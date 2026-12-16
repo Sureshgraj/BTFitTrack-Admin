@@ -1,0 +1,151 @@
+-- Phase 7 tests (analytics, reports, activity logs). All seeded activity is dated March 2001 so the numbers are exact and independent of earlier test files.
+\set ON_ERROR_STOP on
+\set QUIET on
+insert into auth.users values ('{AD7}','admin7@t.test'),('{NA}','notadmin7@t.test'),('{TR7}','tr7@t.test'),('{TR8}','tr8@t.test'),('{TR9}','tr9@t.test'),('{CA}','ca@t.test'),('{CB}','cb@t.test'),('{CC}','cc@t.test');
+insert into public.admin_users values ('{AD7}');
+insert into public.profiles (id, full_name, email, role, created_at) values
+ ('{AD7}','Admin Seven','admin7@t.test','trainer','2001-01-01'),('{NA}','Plain Client','notadmin7@t.test','client','2001-01-01'),
+ ('{TR7}','Trainer Seven','tr7@t.test','trainer','2001-03-02 09:00+00'),('{TR8}','Trainer Eight','tr8@t.test','trainer','2001-03-02 12:00+00'),('{TR9}','Trainer Nine','tr9@t.test','trainer','2001-03-09 12:00+00'),
+ ('{CA}','Client A','ca@t.test','client','2001-03-03 08:00+00'),('{CB}','Client B','cb@t.test','client','2001-03-03 09:00+00'),('{CC}','Client C','cc@t.test','client','2001-03-20 09:00+00');
+insert into public.trainer_profiles (user_id, speciality, city, status, created_at) values
+ ('{TR7}','Yoga','Pune','verified','2001-03-02 09:00+00'),('{TR8}','HIIT','Delhi','verified','2001-03-02 12:00+00'),('{TR9}','Zumba','Goa','rejected','2001-03-09 12:00+00');
+insert into public.trainer_verification_events (trainer_id, admin_id, admin_email, action, from_status, to_status, created_at) values
+ ('{TR7}','{AD7}','admin7@t.test','approve','pending','verified','2001-03-05 10:00+00'),('{TR8}','{AD7}','admin7@t.test','approve','pending','verified','2001-03-12 10:00+00'),('{TR9}','{AD7}','admin7@t.test','reject','pending','rejected','2001-03-12 11:00+00');
+insert into public.posts (id, author_id, content, created_at) values
+ ('e7a00000-0000-0000-0000-000000000001','{CA}','Post one','2001-03-03 10:30+00'),('e7a00000-0000-0000-0000-000000000002','{CB}','Post two','2001-03-03 22:15+00'),('e7a00000-0000-0000-0000-000000000003','{CA}','Post three','2001-03-10 10:45+00'),
+ ('e7a00000-0000-0000-0000-000000000004','{TR7}','A trainer post: never counted','2001-03-03 12:00+00');
+insert into public.post_comments (post_id, author_id, content, created_at) values
+ ('e7a00000-0000-0000-0000-000000000001','{CB}','c1','2001-03-03 10:50+00'),('e7a00000-0000-0000-0000-000000000001','{CC}','c2','2001-03-04 09:00+00'),('e7a00000-0000-0000-0000-000000000003','{CB}','c3','2001-03-10 11:00+00');
+insert into public.post_likes (post_id, user_id, created_at) values
+ ('e7a00000-0000-0000-0000-000000000001','{CB}','2001-03-03 11:00+00'),('e7a00000-0000-0000-0000-000000000002','{CA}','2001-03-03 23:00+00'),('e7a00000-0000-0000-0000-000000000004','{CA}','2001-03-03 13:00+00');
+insert into public.reports (reporter_id, target_type, target_id, reason, status, created_at) values
+ ('{CA}','post','e7a00000-0000-0000-0000-000000000002','Spam','pending','2001-03-04 08:00+00'),('{CB}','post','e7a00000-0000-0000-0000-000000000001','Rude','dismissed','2001-03-04 09:00+00');
+insert into public.moderation_log (admin_id, admin_email, action, target_type, target_id, target_label, created_at) values
+ ('{AD7}','admin7@t.test','post_removed','post','e7a00000-0000-0000-0000-000000000002','Post two','2001-03-06 10:00+00'),('{AD7}','admin7@t.test','comment_removed','comment',null,'c3','2001-03-06 11:00+00'),('{AD7}','admin7@t.test','user_warned','user','{CB}','Client B','2001-03-06 12:00+00');
+insert into public.support_complaints (id, user_id, category, subject, description, status, created_at, resolved_at) values
+ ('e7c00000-0000-0000-0000-000000000001','{CA}','technical','Crash on start','It crashes on start.','resolved','2001-03-07 08:00+00','2001-03-07 14:00+00'),
+ ('e7c00000-0000-0000-0000-000000000002','{CB}','account','Cannot log in','Login fails always.','open','2001-03-07 09:00+00',null),
+ ('e7c00000-0000-0000-0000-000000000003','{TR7}','other','Feature idea','Add a dark theme.','open','2001-03-15 09:00+00',null);
+insert into public.support_history (complaint_id, event, actor_kind, details, created_at) values ('e7c00000-0000-0000-0000-000000000001','status_changed','admin','{"from":"open","to":"resolved"}','2001-03-07 14:00+00');
+grant all on all tables in schema public to anon, authenticated;
+-- Earlier test files grant EXECUTE on every function (a stand-in for Supabase default privileges). Re-running the Phase 7 file resets its functions and the log privileges to a fresh install.
+\ir phase7_analytics.sql
+
+-- ===== access: anon and non-admins get nothing =====
+set role anon; select tst.as_user('', 'anon');
+select tst.expect_fail('anon cannot read the summary', 'select public.admin_analytics_summary()', 'permission denied');
+select tst.expect_fail('anon cannot read the series', 'select * from public.admin_activity_series(''2001-03-01'',''2001-03-31'',''day'')', 'permission denied');
+select tst.expect_fail('anon cannot log a session', 'select public.admin_log_session(''login'')', 'permission denied');
+reset role; select tst.as_user('', '');
+set role authenticated; select tst.as_user('{NA}', 'authenticated');
+select tst.expect_fail('non-admin: summary', 'select public.admin_analytics_summary()', 'not_admin');
+select tst.expect_fail('non-admin: series', 'select * from public.admin_activity_series(''2001-03-01'',''2001-03-31'',''day'')', 'not_admin');
+select tst.expect_fail('non-admin: community profile', 'select * from public.admin_community_profile(''2001-03-01'',''2001-03-31'')', 'not_admin');
+select tst.expect_fail('non-admin cannot forge a login entry', 'select public.admin_log_session(''login'')', 'not_admin');
+select tst.expect_fail('non-admin cannot forge a report export entry', 'select public.admin_log_report_export(''daily'',''2001-03-01'',''2001-03-02'',1)', 'not_admin');
+select tst.expect_eq('non-admin sees no activity rows', (select count(*)::text from public.admin_activity_overview), '0');
+select tst.expect_eq('non-admin reads no audit rows', (select count(*)::text from public.admin_audit_log), '0');
+reset role; select tst.as_user('', '');
+
+-- ===== activity logs cannot be edited or deleted, even by an admin =====
+set role authenticated; select tst.as_user('{AD7}', 'authenticated');
+select tst.expect_fail('admin cannot update the audit log', 'update public.admin_audit_log set note = ''edited''', 'permission denied');
+select tst.expect_fail('admin cannot delete from the audit log', 'delete from public.admin_audit_log', 'permission denied');
+select tst.expect_fail('admin cannot insert a fake audit row', 'insert into public.admin_audit_log (action, target_type) values (''admin_login'', ''session'')', 'permission denied');
+select tst.expect_fail('admin cannot truncate the audit log', 'truncate public.admin_audit_log', 'permission denied');
+select tst.expect_fail('admin cannot update the moderation log', 'update public.moderation_log set note = ''edited''', 'permission denied');
+select tst.expect_fail('admin cannot delete from the moderation log', 'delete from public.moderation_log', 'permission denied');
+select tst.expect_fail('admin cannot truncate the moderation log', 'truncate public.moderation_log', 'permission denied');
+reset role;
+-- Even if privileges were ever widened again, the triggers still refuse (checked as table owner with an API identity).
+select tst.as_user('{AD7}', 'authenticated');
+select tst.expect_fail('trigger blocks UPDATE on the audit log', 'update public.admin_audit_log set note = ''edited''', 'append-only');
+select tst.expect_fail('trigger blocks DELETE on the audit log', 'delete from public.admin_audit_log', 'append-only');
+select tst.expect_fail('trigger blocks TRUNCATE on the audit log', 'truncate public.admin_audit_log', 'append-only');
+select tst.expect_fail('trigger blocks TRUNCATE on the moderation log', 'truncate public.moderation_log', 'append-only');
+select tst.as_user('', '');
+
+-- ===== sign-in / sign-out and report exports are recorded =====
+set role authenticated; select tst.as_user('{AD7}', 'authenticated');
+select public.admin_log_session('login');
+select public.admin_log_session('logout');
+select tst.expect_fail('unknown session event rejected', 'select public.admin_log_session(''hacked'')', 'invalid_action');
+select public.admin_log_report_export('weekly', '2001-03-01', '2001-03-31', 5);
+select tst.expect_fail('unknown report period rejected', 'select public.admin_log_report_export(''yearly'',''2001-03-01'',''2001-03-31'',5)', 'invalid_action');
+select tst.expect_eq('login + logout + export appear in the activity view with the admin name',
+  (select string_agg(action || ':' || category || ':' || admin_name, ',' order by created_at, action) from public.admin_activity_overview where created_at > '2002-01-01' and admin_id = '{AD7}'),
+  'admin_login:session:Admin Seven,admin_logout:session:Admin Seven,report_exported:report:Admin Seven');
+select tst.expect_eq('export entry keeps period and range', (select details ->> 'period' || '/' || (details ->> 'from') || '/' || (details ->> 'to') || '/' || (details ->> 'rows') from public.admin_activity_overview where action = 'report_exported'), 'weekly/2001-03-01/2001-03-31/5');
+reset role; select tst.as_user('', '');
+
+-- ===== activity view: one place for every admin action =====
+set role authenticated; select tst.as_user('{AD7}', 'authenticated');
+select tst.expect_eq('view = audit log + moderation log', (select count(*)::text from public.admin_activity_overview), ((select count(*) from public.admin_audit_log) + (select count(*) from public.moderation_log))::text);
+select tst.expect_eq('trainer approvals/rejections are included (category trainer)', (select count(*)::text from public.admin_activity_overview where category = 'trainer' and created_at < '2002-01-01'), '3');
+select tst.expect_eq('community moderation is included (category community)', (select count(*)::text from public.admin_activity_overview where category = 'community' and created_at < '2002-01-01'), '3');
+select tst.expect_eq('only known categories exist', (select count(*)::text from public.admin_activity_overview where category not in ('session','trainer','client','community','complaint','notification','report')), '0');
+select tst.expect_eq('rows carry admin name, action, affected record, time', (select count(*)::text from public.admin_activity_overview where category = 'community' and created_at < '2002-01-01' and admin_name = 'Admin Seven' and target_label is not null and created_at is not null), '3');
+reset role; select tst.as_user('', '');
+
+-- ===== series: exact numbers from the seeded March 2001 data =====
+set role authenticated; select tst.as_user('{AD7}', 'authenticated');
+select tst.expect_eq('monthly bucket sums everything correctly',
+  (select concat_ws('/', trainer_registrations, trainer_approvals, trainer_rejections, client_registrations, posts, comments, likes, reports, content_removed, complaints, complaints_resolved, admin_actions) from public.admin_activity_series('2001-03-01', '2001-03-31', 'month')),
+  '3/2/1/3/3/3/2/2/2/3/1/6');
+select tst.expect_eq('monthly: one row, dated the 1st', (select count(*)::text || ':' || min(bucket) from public.admin_activity_series('2001-03-01', '2001-03-31', 'month')), '1:2001-03-01');
+select tst.expect_eq('daily: 31 zero-filled rows', (select count(*)::text from public.admin_activity_series('2001-03-01', '2001-03-31', 'day')), '31');
+select tst.expect_eq('daily: 3 March has 2 posts, 1 comment, 2 likes (trainer post and its like are not counted)', (select concat_ws('/', posts, comments, likes) from public.admin_activity_series('2001-03-01', '2001-03-31', 'day') where bucket = '2001-03-03'), '2/1/2');
+select tst.expect_eq('daily: an empty day is all zeros', (select concat_ws('/', trainer_registrations, posts, comments, likes, reports, complaints, admin_actions) from public.admin_activity_series('2001-03-01', '2001-03-31', 'day') where bucket = '2001-03-31'), '0/0/0/0/0/0/0');
+select tst.expect_eq('weekly: weeks start on Monday and only the requested days count', (select string_agg(bucket || '=' || posts || '/' || comments || '/' || complaints || '/' || admin_actions, ' ' order by bucket) from public.admin_activity_series('2001-03-01', '2001-03-31', 'week')),
+  '2001-02-26=2/2/0/0 2001-03-05=1/1/2/4 2001-03-12=0/0/1/2 2001-03-19=0/0/0/0 2001-03-26=0/0/0/0');
+select tst.expect_eq('date filter: a single day', (select concat_ws('/', count(*), sum(reports)) from public.admin_activity_series('2001-03-04', '2001-03-04', 'day')), '1/2');
+select tst.expect_eq('a range with no activity returns zeros, not an error', (select sum(posts + comments + likes + reports + complaints)::text from public.admin_activity_series('2001-06-01', '2001-06-10', 'day')), '0');
+select tst.expect_fail('bad bucket rejected', 'select * from public.admin_activity_series(''2001-03-01'',''2001-03-31'',''hour'')', 'invalid_action');
+select tst.expect_fail('from after to rejected', 'select * from public.admin_activity_series(''2001-03-31'',''2001-03-01'',''day'')', 'invalid_range');
+select tst.expect_fail('null dates rejected', 'select * from public.admin_activity_series(null,''2001-03-01'',''day'')', 'invalid_range');
+select tst.expect_fail('huge range rejected', 'select * from public.admin_activity_series(''1990-01-01'',''2020-01-01'',''day'')', 'range_too_large');
+select tst.expect_fail('too many buckets rejected', 'select * from public.admin_activity_series(''2001-01-01'',''2011-01-01'',''day'')', 'range_too_large');
+reset role; select tst.as_user('', '');
+
+-- ===== community profile (most active periods) =====
+set role authenticated; select tst.as_user('{AD7}', 'authenticated');
+select tst.expect_eq('profile has 24 hour slots and 7 weekday slots', (select count(*) filter (where kind = 'hour') || '/' || count(*) filter (where kind = 'dow') from public.admin_community_profile('2001-03-01', '2001-03-31')), '24/7');
+select tst.expect_eq('profile counts every post and comment once per slot kind', (select sum(n) filter (where kind = 'hour') || '/' || sum(n) filter (where kind = 'dow') from public.admin_community_profile('2001-03-01', '2001-03-31')), '6/6');
+select tst.expect_eq('busiest hours (UTC)', (select string_agg(slot || '=' || n, ' ' order by slot) from public.admin_community_profile('2001-03-01', '2001-03-31') where kind = 'hour' and n > 0), '9=1 10=3 11=1 22=1');
+select tst.expect_eq('busiest weekdays (0 = Sunday)', (select string_agg(slot || '=' || n, ' ' order by slot) from public.admin_community_profile('2001-03-01', '2001-03-31') where kind = 'dow' and n > 0), '0=1 6=5');
+select tst.expect_eq('profile respects the date filter', (select sum(n)::text from public.admin_community_profile('2001-03-04', '2001-03-09') where kind = 'hour'), '1');
+select tst.expect_fail('profile: bad range', 'select * from public.admin_community_profile(''2001-03-31'',''2001-03-01'')', 'invalid_range');
+reset role; select tst.as_user('', '');
+
+-- ===== summary: every number matches an independent count =====
+set role authenticated; select tst.as_user('{AD7}', 'authenticated');
+select public.admin_analytics_summary() as sm \gset
+select tst.expect_eq('trainers.total', (:'sm'::jsonb -> 'trainers' ->> 'total'), (select count(*)::text from public.trainer_profiles));
+select tst.expect_eq('trainers.verified', (:'sm'::jsonb -> 'trainers' ->> 'verified'), (select count(*)::text from public.trainer_profiles where status = 'verified'));
+select tst.expect_eq('trainers.pending', (:'sm'::jsonb -> 'trainers' ->> 'pending'), (select count(*)::text from public.trainer_profiles where status = 'pending'));
+select tst.expect_eq('trainers.suspended', (:'sm'::jsonb -> 'trainers' ->> 'suspended'), (select count(*)::text from public.trainer_profiles where status = 'suspended'));
+select tst.expect_eq('trainer statuses add up to the total', ((:'sm'::jsonb -> 'trainers' ->> 'verified')::int + (:'sm'::jsonb -> 'trainers' ->> 'pending')::int + (:'sm'::jsonb -> 'trainers' ->> 'resubmission')::int + (:'sm'::jsonb -> 'trainers' ->> 'rejected')::int + (:'sm'::jsonb -> 'trainers' ->> 'suspended')::int)::text, (:'sm'::jsonb -> 'trainers' ->> 'total'));
+select tst.expect_eq('clients.total', (:'sm'::jsonb -> 'clients' ->> 'total'), (select count(*)::text from public.profiles where role = 'client'));
+select tst.expect_eq('client account statuses add up to the total', ((:'sm'::jsonb -> 'clients' ->> 'active')::int + (:'sm'::jsonb -> 'clients' ->> 'suspended')::int + (:'sm'::jsonb -> 'clients' ->> 'deactivated')::int)::text, (:'sm'::jsonb -> 'clients' ->> 'total'));
+select tst.expect_eq('clients.assigned', (:'sm'::jsonb -> 'clients' ->> 'assigned'), (select count(distinct client_id)::text from public.client_trainer_links where ended_at is null));
+select tst.expect_eq('community.members = active clients with community access', (:'sm'::jsonb -> 'community' ->> 'members'), (select count(*)::text from public.profiles where role = 'client' and account_status = 'active' and community_status = 'active'));
+select tst.expect_eq('community.posts counts client posts only', (:'sm'::jsonb -> 'community' ->> 'posts'), (select count(*)::text from public.posts p join public.profiles a on a.id = p.author_id where a.role = 'client'));
+select tst.expect_eq('community post statuses add up', ((:'sm'::jsonb -> 'community' ->> 'posts_published')::int + (:'sm'::jsonb -> 'community' ->> 'posts_flagged')::int + (:'sm'::jsonb -> 'community' ->> 'posts_removed')::int)::text, (:'sm'::jsonb -> 'community' ->> 'posts'));
+select tst.expect_eq('community.comments', (:'sm'::jsonb -> 'community' ->> 'comments'), (select count(*)::text from public.post_comments c join public.profiles a on a.id = c.author_id where a.role = 'client'));
+select tst.expect_eq('community.likes counts likes on client posts only', (:'sm'::jsonb -> 'community' ->> 'likes'), (select count(*)::text from public.post_likes l join public.posts p on p.id = l.post_id join public.profiles a on a.id = p.author_id where a.role = 'client'));
+select tst.expect_eq('community.reports', (:'sm'::jsonb -> 'community' ->> 'reports'), (select count(*)::text from public.reports where target_type in ('post','comment','user')));
+select tst.expect_eq('report statuses add up', ((:'sm'::jsonb -> 'community' ->> 'reports_pending')::int + (:'sm'::jsonb -> 'community' ->> 'reports_reviewing')::int + (:'sm'::jsonb -> 'community' ->> 'reports_resolved')::int + (:'sm'::jsonb -> 'community' ->> 'reports_dismissed')::int)::text, (:'sm'::jsonb -> 'community' ->> 'reports'));
+select tst.expect_eq('complaints.total', (:'sm'::jsonb -> 'complaints' ->> 'total'), (select count(*)::text from public.support_complaints));
+select tst.expect_eq('complaint statuses add up', ((:'sm'::jsonb -> 'complaints' ->> 'open')::int + (:'sm'::jsonb -> 'complaints' ->> 'in_progress')::int + (:'sm'::jsonb -> 'complaints' ->> 'resolved')::int + (:'sm'::jsonb -> 'complaints' ->> 'closed')::int)::text, (:'sm'::jsonb -> 'complaints' ->> 'total'));
+select tst.expect_eq('complaints by category add up', (select sum(value::int)::text from jsonb_each_text(:'sm'::jsonb -> 'complaints' -> 'by_category')), (:'sm'::jsonb -> 'complaints' ->> 'total'));
+select tst.expect_eq('admin.actions excludes sign-in / sign-out', (:'sm'::jsonb -> 'admin' ->> 'actions'), (select count(*)::text from public.admin_activity_overview where category <> 'session'));
+select tst.expect_eq('top trainers: at most 10, sorted by client count', (select (jsonb_array_length(:'sm'::jsonb -> 'trainers' -> 'top_by_clients') <= 10 and (select coalesce(bool_and((a ->> 'clients')::int >= (b ->> 'clients')::int), true) from jsonb_array_elements(:'sm'::jsonb -> 'trainers' -> 'top_by_clients') with ordinality x(a, i) join jsonb_array_elements(:'sm'::jsonb -> 'trainers' -> 'top_by_clients') with ordinality y(b, j) on y.j = x.i + 1))::text), 'true');
+reset role; select tst.as_user('', '');
+
+-- ===== re-running the SQL file is harmless and keeps the protections =====
+\ir phase7_analytics.sql
+set role authenticated; select tst.as_user('{AD7}', 'authenticated');
+select tst.expect_fail('still append-only after a re-run', 'delete from public.admin_audit_log', 'permission denied');
+select tst.expect_eq('data survives a re-run', (select count(*)::text from public.admin_activity_overview where created_at < '2002-01-01'), '6');
+reset role; select tst.as_user('', '');
+\echo ALL PHASE 7 SQL CHECKS PASSED

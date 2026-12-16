@@ -1,0 +1,60 @@
+-- Phase 12 tests: the app's community feed against the real policies. M1, M2 = clients; MB = client blocked from the community; MT = trainer; MA = admin. Rolled back at the end.
+\set ON_ERROR_STOP on
+\set QUIET on
+begin;
+insert into auth.users values ('{ZM1}','m1@t.test'),('{ZM2}','m2@t.test'),('{ZMB}','mb@t.test'),('{ZMT}','mt@t.test'),('{ZMA}','ma@t.test');
+insert into public.admin_users values ('{ZMA}');
+insert into public.profiles (id, full_name, email, role) values ('{ZM1}','Mia One','m1@t.test','client'),('{ZM2}','Max Two','m2@t.test','client'),('{ZMB}','Blocked B','mb@t.test','client'),('{ZMT}','Trainer MT','mt@t.test','trainer'),('{ZMA}','Admin','ma@t.test','trainer');
+create function tst.n3(q text) returns text language plpgsql as $$ declare v text; begin execute q into v; return v; end $$;
+grant execute on function tst.n3(text) to public;
+select tst.as_user('{ZMA}', 'authenticated'); set role authenticated;
+select public.admin_member_action('{ZMB}', 'block', 'phase12 test');
+reset role;
+
+set role authenticated; select tst.as_user('{ZM1}', 'authenticated');
+select tst.expect_eq('client posts with the app''s own id and extra fields', tst.affected('insert into public.posts (id, author_id, content, meta) values (''{ZPX}'', ''{ZM1}'', ''Day 1 done'', ''{"tag":"Progress Update","shares":0}'')'), '1');
+select tst.expect_fail('cannot post as someone else', 'insert into public.posts (author_id, content) values (''{ZM2}'', ''fake'')', 'row-level security');
+select tst.expect_fail('oversized meta is refused', 'insert into public.posts (author_id, content, meta) values (''{ZM1}'', ''x'', jsonb_build_object(''a'', repeat(''b'', 30000)))', 'violates');
+select tst.expect_fail('overlong post is refused', 'insert into public.posts (author_id, content) values (''{ZM1}'', repeat(''a'', 10001))', 'violates');
+select tst.as_user('{ZM2}', 'authenticated');
+select tst.expect_eq('another client reads the post with its extra fields', tst.n3('select meta->>''tag'' from public.posts where id = ''{ZPX}'''), 'Progress Update');
+select tst.expect_eq('another client comments', tst.affected('insert into public.post_comments (id, post_id, author_id, content) values (''{ZCX}'', ''{ZPX}'', ''{ZM2}'', ''Nice!'')'), '1');
+select tst.expect_fail('comment as someone else is refused', 'insert into public.post_comments (post_id, author_id, content) values (''{ZPX}'', ''{ZM1}'', ''forged'')', 'row-level security');
+select tst.expect_eq('another client likes', tst.affected('insert into public.post_likes (post_id, user_id) values (''{ZPX}'', ''{ZM2}'')'), '1');
+select tst.expect_fail('like as someone else is refused', 'insert into public.post_likes (post_id, user_id) values (''{ZPX}'', ''{ZM1}'')', 'row-level security');
+select tst.expect_eq('another client reports the post', tst.affected('insert into public.reports (reporter_id, target_type, target_id, reason, details) values (''{ZM2}'', ''post'', ''{ZPX}'', ''Spam'', ''looks like an ad'')'), '1');
+select tst.expect_eq('cannot edit another member''s post (0 rows)', tst.affected('update public.posts set content = ''hacked'' where id = ''{ZPX}'''), '0');
+select tst.expect_eq('can read the authors'' names', tst.n3('select string_agg(full_name, '','' order by full_name) from public.community_authors(array[''{ZM1}''::uuid, ''{ZM2}''::uuid, ''{ZMT}''::uuid, ''{ZMB}''::uuid])'), 'Max Two,Mia One');
+select tst.expect_eq('the directory returns names only', tst.n3('select pg_get_function_result(''public.community_authors(uuid[])''::regprocedure)'), 'TABLE(id uuid, full_name text)');
+select tst.as_user('{ZM1}', 'authenticated');
+select tst.expect_eq('the author sees the comment and the like', tst.n3('select (select count(*) from public.post_comments)::text || (select count(*) from public.post_likes)::text'), '11');
+select tst.expect_eq('the author edits their own post', tst.affected('update public.posts set content = ''Day 1 done (edited)'' where id = ''{ZPX}'''), '1');
+select tst.expect_eq('the author cannot read the report about them', tst.n3('select count(*) from public.reports'), '0');
+-- admin moderation reaches the app
+select tst.as_user('{ZMA}', 'authenticated');
+select tst.expect_eq('the admin sees the report', tst.n3('select count(*) from public.reports where target_id = ''{ZPX}'''), '1');
+select tst.expect_eq('the admin sees the post', tst.n3('select count(*) from public.posts where id = ''{ZPX}'''), '1');
+-- blocked, trainer, anon
+select tst.as_user('{ZMB}', 'authenticated');
+select tst.expect_eq('a client blocked from the community reads nothing', tst.n3('select count(*) from public.posts'), '0');
+select tst.expect_fail('...and cannot post', 'insert into public.posts (author_id, content) values (''{ZMB}'', ''hi'')', 'row-level security');
+select tst.expect_eq('...and gets no names', tst.n3('select count(*) from public.community_authors(array[''{ZM1}''::uuid])'), '0');
+select tst.as_user('{ZMT}', 'authenticated');
+select tst.expect_eq('a trainer reads no community posts', tst.n3('select count(*) from public.posts'), '0');
+select tst.expect_eq('a trainer gets no member names', tst.n3('select count(*) from public.community_authors(array[''{ZM1}''::uuid])'), '0');
+select tst.expect_fail('a trainer cannot post', 'insert into public.posts (author_id, content) values (''{ZMT}'', ''hi'')', 'row-level security');
+reset role; select tst.as_user('', 'anon'); set role anon;
+select tst.expect_fail('signed-out visitors cannot list authors', 'select * from public.community_authors(array[''{ZM1}''::uuid])', 'permission denied');
+-- platform switches
+reset role; insert into public.app_flags values ('community_enabled', true);
+select tst.as_user('{ZM1}', 'authenticated'); set role authenticated;
+select tst.expect_eq('a signed-in client reads the switches', tst.n3('select value::text from public.app_flags where key = ''community_enabled'''), 'true');
+select tst.expect_fail('...but cannot change them', 'update public.app_flags set value = false', 'permission denied');
+select tst.expect_fail('...or add one', 'insert into public.app_flags values (''x'', true)', 'permission denied');
+select tst.as_user('{ZMA}', 'authenticated');
+select tst.expect_fail('even an admin cannot change them through the API (owner SQL only)', 'update public.app_flags set value = false', 'permission denied');
+reset role; select tst.as_user('', 'anon'); set role anon;
+select tst.expect_fail('signed-out visitors cannot read them', 'select * from public.app_flags', 'permission denied');
+reset role;
+\echo ALL PHASE 12 SQL CHECKS PASSED
+rollback;

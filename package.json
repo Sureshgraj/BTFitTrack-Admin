@@ -1,0 +1,23 @@
+{
+  "name": "fittrack-admin",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Central Admin website for FitTrack (Supabase Auth + server-side admin role check).",
+  "type": "module",
+  "engines": {
+    "node": ">=20"
+  },
+  "scripts": {
+    "start": "node server.mjs",
+    "dev:mock": "node tests/dev-mock.mjs",
+    "test": "node tests/security.test.mjs && node tests/trainers.test.mjs && node tests/clients.test.mjs && node tests/community.test.mjs && node tests/support.test.mjs && node tests/analytics.test.mjs && node tests/deploy.test.mjs",
+    "test:clients": "node tests/clients.test.mjs",
+    "test:sql": "tests/sql/run.sh",
+    "test:community": "node tests/community.test.mjs",
+    "test:support": "node tests/support.test.mjs",
+    "test:ui": "node tests/ui-support.mjs && node tests/ui-analytics.mjs && node tests/ui-all.mjs",
+    "test:analytics": "node tests/analytics.test.mjs",
+    "build": "node scripts/check.mjs",
+    "test:deploy": "node tests/deploy.test.mjs"
+  }
+}

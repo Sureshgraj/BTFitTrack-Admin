@@ -1,0 +1,135 @@
+-- Phase 8 role-matrix tests. Runs FIRST, on the clean install: no blanket grants, so the real privileges are what is tested.
+-- Roles: anon, client K1 (assigned to T8), client K2 (unassigned), suspended client KS, trainer T8 (verified), T8S (suspended), T8P (pending), admin A8.
+\set ON_ERROR_STOP on
+\set QUIET on
+begin;  -- everything below is rolled back at the end so later test files start from their own data
+insert into auth.users values ('{A8}','a8@t.test'),('{T8}','t8@t.test'),('{T8S}','t8s@t.test'),('{T8P}','t8p@t.test'),('{K1}','k1@t.test'),('{K2}','k2@t.test'),('{K3}','k3@t.test'),('{KS}','ks@t.test');
+insert into public.admin_users values ('{A8}');
+insert into public.profiles (id, full_name, email, role) values
+ ('{A8}','Admin Eight','a8@t.test','trainer'),('{T8}','Trainer 8','t8@t.test','trainer'),('{T8S}','Trainer 8S','t8s@t.test','trainer'),('{T8P}','Trainer 8P','t8p@t.test','trainer'),
+ ('{K1}','Client 1','k1@t.test','client'),('{K2}','Client 2','k2@t.test','client'),('{K3}','Client 3','k3@t.test','client'),('{KS}','Client S','ks@t.test','client');
+insert into public.trainer_profiles (user_id, speciality, city, status, is_active) values ('{T8}','Yoga','Pune','verified',true),('{T8S}','HIIT','Delhi','verified',true),('{T8P}','Zumba','Goa','pending',false);
+insert into public.client_trainer_links (client_id, trainer_id) values ('{K1}','{T8}'),('{KS}','{T8}');
+-- stand-in for the apps' own profile policies (the apps own these; Phase 4 adds to them)
+create policy app_profile_update on public.profiles for update to authenticated using (id = auth.uid());
+create policy app_profile_insert on public.profiles for insert to authenticated with check (id = auth.uid());
+-- suspend through the admin RPC so the audit trail is written the real way
+select tst.as_user('{A8}', 'authenticated');
+set role authenticated;
+select public.admin_client_action('{KS}', 'suspend', 'phase8 test');
+reset role;
+update public.profiles set account_status = 'suspended' where id = '{T8S}';  -- (owner-level setup; trainers are suspended by the admin screens in the real app)
+
+-- a write the caller must not be able to make: it may raise OR affect 0 rows, but the stored value must not change
+create function tst.expect_unchanged(label text, stmt text, chk text, want text) returns void language plpgsql as $$ declare got text; begin
+  begin execute stmt; exception when others then null; end;
+  execute 'reset role'; execute chk into got; execute 'set role authenticated';
+  if got is not distinct from want then raise warning 'PASS  %', label; else raise exception 'FAIL % : value changed to %', label, got; end if; end $$;
+create function tst.expect_blocked(label text, tbl text) returns void language plpgsql as $$ declare n bigint; begin
+  begin execute 'select count(*) from ' || tbl into n; exception when insufficient_privilege then raise warning 'PASS  % (permission denied)', label; return; end;
+  if n = 0 then raise warning 'PASS  % (0 rows)', label; else raise exception 'FAIL % : sees % rows', label, n; end if; end $$;
+-- ===== A. signed-out visitors (anon) see and do nothing =====
+set role anon; select tst.as_user('', 'anon');
+select tst.expect_blocked('anon cannot read profiles', 'public.profiles');
+select tst.expect_blocked('anon cannot read trainer_profiles', 'public.trainer_profiles');
+select tst.expect_blocked('anon cannot read admin_users', 'public.admin_users');
+select tst.expect_blocked('anon cannot read admin_audit_log', 'public.admin_audit_log');
+select tst.expect_blocked('anon cannot read moderation_log', 'public.moderation_log');
+select tst.expect_blocked('anon cannot read support_complaints', 'public.support_complaints');
+select tst.expect_blocked('anon cannot read admin_client_overview', 'public.admin_client_overview');
+select tst.expect_fail('anon cannot call is_admin-gated rpc', 'select public.admin_client_action(''{K1}'', ''suspend'', ''x'')', 'permission denied');
+select tst.expect_fail('anon cannot even call is_admin()', 'select public.is_admin()', 'permission denied');
+
+-- ===== B. every admin_* function refuses every non-admin =====
+-- Calls each function with NULL arguments as the given user. A refused call must raise 42501 (not_admin) before doing anything.
+reset role;
+create function tst.admin_fn_matrix(uid text, r text) returns text language plpgsql as $$
+declare f record; args text; n int := 0; bad text := ''; code text;
+begin
+  perform set_config('request.jwt.claim.sub', uid, false); perform set_config('request.jwt.claim.role', r, false);
+  for f in select p.oid, p.proname, p.pronargs from pg_proc p where p.pronamespace = 'public'::regnamespace and p.proname like 'admin\_%' and p.prokind = 'f' loop
+    if not has_function_privilege(r, f.oid, 'execute') then n := n + 1; continue; end if;  -- not even callable: also fine
+    args := (select string_agg('null', ',') from generate_series(1, f.pronargs));
+    execute 'set local role ' || r;
+    begin
+      execute format('select public.%I(%s)', f.proname, coalesce((select string_agg('null::' || format_type(t, null), ',') from unnest((select proargtypes::oid[] from pg_proc where oid = f.oid)) t), ''));
+      bad := bad || f.proname || '(ran) ';
+    exception when others then
+      get stacked diagnostics code = returned_sqlstate;
+      if code <> '42501' then bad := bad || f.proname || '(' || code || ') '; end if;
+    end;
+    execute 'reset role';
+    n := n + 1;
+  end loop;
+  return case when bad = '' then 'ok:' || n else bad end;
+end $$;
+select tst.expect_eq('anon: every admin_ function refused', (select left(tst.admin_fn_matrix('', 'anon'), 3)), 'ok:');
+select tst.expect_eq('client: every admin_ function refused', left(tst.admin_fn_matrix('{K1}', 'authenticated'), 3), 'ok:');
+select tst.expect_eq('unassigned client: every admin_ function refused', left(tst.admin_fn_matrix('{K2}', 'authenticated'), 3), 'ok:');
+select tst.expect_eq('suspended client: every admin_ function refused', left(tst.admin_fn_matrix('{KS}', 'authenticated'), 3), 'ok:');
+select tst.expect_eq('verified trainer: every admin_ function refused', left(tst.admin_fn_matrix('{T8}', 'authenticated'), 3), 'ok:');
+select tst.expect_eq('pending trainer: every admin_ function refused', left(tst.admin_fn_matrix('{T8P}', 'authenticated'), 3), 'ok:');
+select tst.expect_eq('suspended trainer: every admin_ function refused', left(tst.admin_fn_matrix('{T8S}', 'authenticated'), 3), 'ok:');
+select tst.expect_eq('matrix really covered functions', (tst.admin_fn_matrix('{K1}', 'authenticated') ~ 'ok:[0-9]{2,}')::text, 'true');
+
+-- ===== C. client permissions =====
+set role authenticated; select tst.as_user('{K1}', 'authenticated');
+select tst.expect_eq('client is not admin', public.is_admin()::text, 'false');
+select tst.expect_eq('client sees only own profile', (select string_agg(id::text, ',') from public.profiles), '{K1}');
+select tst.expect_eq('client cannot read admin_users (not their row)', (select count(*)::text from public.admin_users), '0');
+select tst.expect_eq('client cannot read audit log', (select count(*)::text from public.admin_audit_log), '0');
+select tst.expect_eq('client cannot read moderation log', (select count(*)::text from public.moderation_log), '0');
+select tst.expect_eq('client cannot see trainer overview', (select count(*)::text from public.admin_trainer_overview), '0');
+select tst.expect_eq('client cannot see client overview', (select count(*)::text from public.admin_client_overview), '0');
+select tst.expect_fail('client cannot make themselves admin', 'insert into public.admin_users values (''{K1}'')', 'permission denied');
+select tst.expect_fail('client cannot change own account_status', 'update public.profiles set account_status = ''deactivated'' where id = ''{K1}''', '42501');
+select tst.expect_eq('client cannot change someone else (0 rows)', tst.affected('update public.profiles set full_name = ''x'' where id = ''{K2}'''), '0');
+select tst.expect_fail('client cannot write audit log', 'insert into public.admin_audit_log (admin_id, admin_email, action) values (''{K1}'', ''x'', ''x'')', 'permission denied');
+select tst.expect_fail('client cannot link themselves to a trainer', 'insert into public.client_trainer_links (client_id, trainer_id) values (''{K1}'',''{T8P}'')', 'row-level security');
+
+-- ===== D. suspended accounts =====
+select tst.as_user('{KS}', 'authenticated');
+select tst.expect_fail('suspended client cannot reactivate themselves', 'update public.profiles set account_status = ''active'' where id = ''{KS}''', '42501');
+select tst.expect_eq('suspended client is flagged inactive', public.is_account_active('{KS}')::text, 'false');
+select tst.expect_fail('suspended client cannot post', 'insert into public.posts (author_id, content) values (''{KS}'', ''hi'')', 'row-level security');
+select tst.as_user('{K1}', 'authenticated');
+select tst.expect_eq('active client is flagged active', public.is_account_active('{K1}')::text, 'true');
+select tst.expect_eq('active client can post (control)', tst.affected('insert into public.posts (author_id, content) values (''{K1}'', ''hello'')'), '1');
+select tst.as_user('{T8S}', 'authenticated');
+select tst.expect_eq('suspended trainer is flagged inactive', public.is_account_active('{T8S}')::text, 'false');
+select tst.expect_fail('suspended trainer cannot post', 'insert into public.posts (author_id, content) values (''{T8S}'', ''hi'')', 'row-level security');
+
+-- ===== E. trainer permissions =====
+select tst.as_user('{T8}', 'authenticated');
+select tst.expect_eq('trainer is not admin', public.is_admin()::text, 'false');
+select tst.expect_eq('trainer sees only self + assigned ACTIVE clients (suspended client KS hidden)', (select string_agg(id::text, ',' order by id::text) from public.profiles), '{T8},{K1}');
+select tst.expect_unchanged('trainer cannot change own verification status', 'update public.trainer_profiles set status = ''rejected'' where user_id = ''{T8}''', 'select status from public.trainer_profiles where user_id = ''{T8}'' ', 'verified');
+select tst.as_user('{T8P}', 'authenticated');
+select tst.expect_unchanged('pending trainer cannot approve themselves', 'update public.trainer_profiles set status = ''verified'' where user_id = ''{T8P}''', 'select status from public.trainer_profiles where user_id = ''{T8P}'' ', 'pending');
+select tst.expect_eq('trainer cannot read admin log', (select count(*)::text from public.admin_audit_log), '0');
+select tst.expect_eq('trainer cannot read support complaints of others', (select count(*)::text from public.support_complaints), '0');
+
+-- ===== F. admin =====
+select tst.as_user('{A8}', 'authenticated');
+select tst.expect_eq('admin is admin', public.is_admin()::text, 'true');
+select tst.expect_eq('admin sees client overview', (select count(*)::text from public.admin_client_overview), '4');
+select tst.expect_eq('admin sees trainer overview', (select count(*)::text from public.admin_trainer_overview), '3');
+select tst.expect_eq('admin sees profiles', (select count(*)::text from public.profiles where id in ('{K1}','{K2}','{KS}','{T8}')), '4');
+select tst.expect_eq('suspension was logged', (select count(*)::text from public.admin_audit_log where target_id = '{KS}' and action ilike '%suspend%'), '1');
+
+-- ===== G. logs cannot be edited, even by an admin =====
+select tst.expect_fail('admin cannot update audit log', 'update public.admin_audit_log set action = ''x''', 'permission denied');
+select tst.expect_fail('admin cannot delete audit log', 'delete from public.admin_audit_log', 'permission denied');
+select tst.expect_fail('admin cannot insert audit log directly', 'insert into public.admin_audit_log (admin_id, admin_email, action) values (''{A8}'', ''x'', ''forged'')', 'permission denied');
+select tst.expect_fail('admin cannot update moderation log', 'update public.moderation_log set action = ''x''', 'permission denied');
+select tst.expect_fail('admin cannot delete moderation log', 'delete from public.moderation_log', 'permission denied');
+select tst.expect_fail('admin cannot grant admin through the API', 'insert into public.admin_users values (''{K2}'')', 'permission denied');
+reset role;
+insert into public.moderation_log (admin_id, admin_email, action, target_type, target_label) values ('{A8}','a8@t.test','post_removed','post','phase8 row');
+-- even the table owner is stopped by the tamper trigger
+select tst.expect_fail('owner cannot update audit log (trigger)', 'update public.admin_audit_log set action = ''x''', 'append-only');
+select tst.expect_fail('owner cannot delete audit log (trigger)', 'delete from public.admin_audit_log', 'append-only');
+select tst.expect_fail('owner cannot update moderation log (trigger)', 'update public.moderation_log set action = ''x''', 'append-only');
+select tst.expect_fail('owner cannot delete moderation log (trigger)', 'delete from public.moderation_log', 'append-only');
+\echo ALL PHASE 8 SQL CHECKS PASSED
+rollback;

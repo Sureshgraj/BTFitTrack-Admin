@@ -1,0 +1,5 @@
+import { esc } from '../ui.js';
+export const loading = (n = 3) => `<div class="empty muted" aria-busy="true">Loading…</div>`;
+export const empty = (msg, hint = '') => `<div class="empty"><b style="display:block;color:var(--text);font-weight:500">${esc(msg)}</b>${hint ? `<span>${esc(hint)}</span>` : ''}</div>`;
+const MSG = { analytics: 'The analytics database changes are not installed yet. Run supabase/phase7_analytics.sql in the Supabase SQL editor.', support: 'The complaints and notifications database changes are not installed yet. Run supabase/phase6_support.sql in the Supabase SQL editor.', setup: 'The community database changes are not installed yet. Run supabase/phase5_community.sql in the Supabase SQL editor.', missing: 'This table doesn’t exist in Supabase yet. Run supabase/schema.sql.', forbidden: 'Access denied by Supabase. Check that your account is in admin_users and the admin read policies exist.', error: 'Couldn’t load this data. Try again.' };
+export const failed = (kind) => `<div class="empty"><b style="display:block;color:var(--bad);font-weight:500">Couldn’t load</b><span>${esc(MSG[kind] || MSG.error)}</span></div>`;

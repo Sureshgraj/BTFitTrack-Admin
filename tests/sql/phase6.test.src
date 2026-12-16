@@ -1,0 +1,182 @@
+-- Phase 6 tests (complaints + notifications). Tokens like {CL1} are replaced with fixed UUIDs by gen.py.
+\set ON_ERROR_STOP on
+\set QUIET on
+insert into auth.users values ('{AD6}','admin6@t.test'),('{TR6}','tr6@t.test'),('{TX6}','tx6@t.test'),('{CL1}','cl1@t.test'),('{CL2}','cl2@t.test'),('{CL3}','cl3@t.test'),('{CL4}','cl4@t.test');
+insert into public.admin_users values ('{AD6}');
+insert into public.profiles (id, full_name, email, role) values
+ ('{AD6}','Admin Six','admin6@t.test','trainer'),('{TR6}','Trainer Six','tr6@t.test','trainer'),('{TX6}','Trainer Sixb','tx6@t.test','trainer'),
+ ('{CL1}','Client One','cl1@t.test','client'),('{CL2}','Client Two','cl2@t.test','client'),('{CL3}','Client Three','cl3@t.test','client'),('{CL4}','Client Four','cl4@t.test','client');
+update public.profiles set account_status = 'suspended' where id = '{CL4}';
+grant all on all tables in schema public to anon, authenticated;
+-- Earlier test files grant EXECUTE on every function (a stand-in for Supabase's default privileges). Re-running the Phase 6 file resets its functions to what a fresh install has.
+\ir phase6_support.sql
+
+-- ===== users file complaints (only through the function) =====
+set role anon; select tst.as_user('', 'anon');
+select tst.expect_fail('anon cannot file a complaint', 'select public.support_submit(''other'',''Hello there'',''Some description'')', 'permission denied');
+reset role; select tst.as_user('', '');
+set role authenticated; select tst.as_user('{CL1}', 'authenticated');
+select public.support_submit('technical', 'App crashes on login', 'It closes right after I tap login.') as c1 \gset
+select tst.expect_fail('bad category rejected', 'select public.support_submit(''billing'',''Hello there'',''Some description'')', 'invalid_category');
+select tst.expect_fail('short subject rejected', 'select public.support_submit(''other'',''Hi'',''Some description'')', 'subject_invalid');
+select tst.expect_fail('short description rejected', 'select public.support_submit(''other'',''Hello there'',''x'')', 'description_invalid');
+select tst.expect_fail('client cannot insert complaints directly', 'insert into public.support_complaints (user_id, category, subject, description) values (''{CL1}'',''other'',''Hello there'',''Some description'')', 'row-level security');
+reset role; select tst.as_user('', '');
+select tst.expect_eq('new complaint is open / normal / unread', (select status || '/' || priority || '/' || admin_unread from public.support_complaints where id = :'c1'), 'open/normal/true');
+select tst.expect_eq('admins got an alert for it', (select count(*)::text from public.admin_notifications where title like 'New complaint:%'), '1');
+select tst.expect_eq('history has the created event', (select count(*)::text from public.support_history where complaint_id = :'c1' and event = 'created' and actor_kind = 'user'), '1');
+set role authenticated; select tst.as_user('{TR6}', 'authenticated');
+select public.support_submit('trainer', 'Client never shows up', 'Details about the issue.') as c2 \gset
+select tst.as_user('{CL2}', 'authenticated');
+select public.support_submit('community', 'Rude comments in feed', 'Details about the issue.') as c3 \gset
+reset role; select tst.as_user('', '');
+-- throttle
+set role authenticated; select tst.as_user('{CL3}', 'authenticated');
+select count(public.support_submit('other', 'Spam request ' || g, 'Spam description')) from generate_series(1, 10) g \gset
+select tst.expect_fail('11th request in a day is refused', 'select public.support_submit(''other'',''One too many'',''Spam description'')', 'too_many_requests');
+reset role; select tst.as_user('', '');
+
+-- ===== privacy: users see only their own =====
+set role authenticated; select tst.as_user('{CL1}', 'authenticated');
+select tst.expect_eq('client sees only own complaint', (select count(*)::text from public.support_complaints), '1');
+select tst.expect_eq('client sees no history', (select count(*)::text from public.support_history), '0');
+select tst.expect_eq('client sees no announcements table', (select count(*)::text from public.announcements), '0');
+select tst.expect_eq('client sees no admin alerts', (select count(*)::text from public.admin_notifications), '0');
+select tst.expect_eq('client sees no admin overview view rows', (select count(*)::text from public.admin_complaint_overview), '0');
+select tst.expect_eq('client cannot edit a complaint (priority)', tst.affected('update public.support_complaints set priority = ''urgent'''), '0');
+select tst.expect_eq('client cannot delete a complaint', tst.affected('delete from public.support_complaints'), '0');
+select tst.as_user('{TR6}', 'authenticated');
+select tst.expect_eq('trainer sees only own complaint', (select count(*)::text from public.support_complaints), '1');
+select tst.expect_eq('trainer cannot read a client complaint', (select count(*)::text from public.support_complaints where id = :'c1'), '0');
+reset role; select tst.as_user('', '');
+
+-- ===== who may call the admin functions =====
+set role anon; select tst.as_user('', 'anon');
+select tst.expect_fail('anon cannot reply', 'select public.admin_complaint_reply(gen_random_uuid(),''x'')', 'permission denied');
+reset role; select tst.as_user('', '');
+set role authenticated; select tst.as_user('{CL1}', 'authenticated');
+select tst.expect_fail('client cannot reply as admin', format('select public.admin_complaint_reply(%L,''x'')', :'c1'), 'not_admin');
+select tst.expect_fail('client cannot change status', format('select public.admin_complaint_status(%L,''resolved'',''x'')', :'c1'), 'not_admin');
+select tst.expect_fail('client cannot change priority', format('select public.admin_complaint_priority(%L,''urgent'')', :'c1'), 'not_admin');
+select tst.expect_fail('client cannot add notes', format('select public.admin_complaint_note(%L,''x'')', :'c1'), 'not_admin');
+select tst.expect_fail('client cannot mark read', format('select public.admin_complaint_mark_read(%L)', :'c1'), 'not_admin');
+select tst.expect_fail('client cannot send announcements', 'select public.admin_send_announcement(''Hello'',''World'',''announcement'',''all_clients'')', 'not_admin');
+select tst.expect_fail('client cannot cancel announcements', 'select public.admin_cancel_announcement(gen_random_uuid())', 'not_admin');
+select tst.as_user('{TR6}', 'authenticated');
+select tst.expect_fail('trainer cannot send announcements', 'select public.admin_send_announcement(''Hello'',''World'',''announcement'',''all_clients'')', 'not_admin');
+select tst.expect_fail('trainer cannot call internal helper', 'select public._asaudit(''x'',''complaint'',null,null,null,null)', 'permission denied');
+reset role; select tst.as_user('', '');
+
+-- ===== admin workflow =====
+set role authenticated; select tst.as_user('{AD6}', 'authenticated');
+select tst.expect_eq('admin sees all complaints with user + role', (select count(*)::text from public.admin_complaint_overview), '13');
+select tst.expect_eq('overview shows name, role, category', (select user_name || '|' || user_role || '|' || category from public.admin_complaint_overview where id = :'c2'), 'Trainer Six|trainer|trainer');
+select tst.expect_eq('unread count', (select count(*)::text from public.admin_complaint_overview where admin_unread and id in (:'c1', :'c2', :'c3')), '3');
+select public.admin_complaint_mark_read(:'c1');
+select tst.expect_eq('opening marks it read', (select admin_unread::text from public.support_complaints where id = :'c1'), 'false');
+select tst.expect_fail('reply cannot be empty', format('select public.admin_complaint_reply(%L,''   '')', :'c1'), 'body_required');
+select tst.expect_fail('unknown complaint', 'select public.admin_complaint_reply(gen_random_uuid(),''hi'')', 'complaint_not_found');
+select public.admin_complaint_reply(:'c1', 'Thanks, please update the app.');
+select tst.expect_eq('first reply moves open -> in_progress', (select status from public.support_complaints where id = :'c1'), 'in_progress');
+select tst.expect_eq('reply stored', (select count(*)::text from public.support_replies where complaint_id = :'c1' and author_kind = 'admin' and not is_note), '1');
+select tst.expect_eq('user notified of reply', (select count(*)::text from public.user_notifications where user_id = '{CL1}' and kind = 'complaint_reply' and complaint_id = :'c1'), '1');
+select tst.expect_fail('priority same as current is refused', format('select public.admin_complaint_priority(%L,''normal'')', :'c1'), 'invalid_transition');
+select tst.expect_fail('bad priority', format('select public.admin_complaint_priority(%L,''critical'')', :'c1'), 'invalid_action');
+select public.admin_complaint_priority(:'c1', 'high', 'Affects login');
+select tst.expect_eq('priority set', (select priority from public.support_complaints where id = :'c1'), 'high');
+select public.admin_complaint_note(:'c1', 'Reproduced on Android 14.');
+select tst.expect_fail('note required', format('select public.admin_complaint_note(%L,'' '')', :'c1'), 'note_required');
+select tst.expect_fail('resolve needs a note', format('select public.admin_complaint_status(%L,''resolved'')', :'c1'), 'note_required');
+select tst.expect_fail('cannot jump to Open from In Progress', format('select public.admin_complaint_status(%L,''open'',''x'')', :'c1'), 'invalid_transition');
+select tst.expect_fail('same status refused', format('select public.admin_complaint_status(%L,''in_progress'',''x'')', :'c1'), 'invalid_transition');
+select tst.expect_fail('note over 1000 chars refused', format('select public.admin_complaint_status(%L,''resolved'',%L)', :'c1', repeat('x', 1001)), 'note_too_long');
+select public.admin_complaint_status(:'c1', 'resolved', 'Fixed in 2.3.1');
+select tst.expect_eq('resolved + timestamp + note', (select status || '|' || (resolved_at is not null) || '|' || resolution_note from public.support_complaints where id = :'c1'), 'resolved|true|Fixed in 2.3.1');
+select tst.expect_eq('user notified of status change', (select count(*)::text from public.user_notifications where user_id = '{CL1}' and kind = 'complaint_status' and message like '%resolved%'), '1');
+reset role; select tst.as_user('', '');
+
+-- ===== the user's side: replies, internal notes hidden, reopen =====
+set role authenticated; select tst.as_user('{CL1}', 'authenticated');
+select tst.expect_eq('user sees the admin reply', (select count(*)::text from public.support_replies where complaint_id = :'c1'), '1');
+select tst.expect_eq('user does NOT see internal notes', (select count(*)::text from public.support_replies where is_note), '0');
+select tst.expect_eq('user sees their notifications', (select count(*)::text from public.user_notifications), '2');
+select tst.expect_fail('user cannot reply to someone else''s complaint', format('select public.support_user_reply(%L,''hi'')', :'c2'), 'complaint_not_found');
+select tst.expect_fail('user cannot reply with empty text', format('select public.support_user_reply(%L,'' '')', :'c1'), 'body_invalid');
+select public.support_user_reply(:'c1', 'Still happens on my other phone.');
+reset role; select tst.as_user('', '');
+select tst.expect_eq('user reply re-opens a resolved request and flags it unread', (select status || '|' || admin_unread from public.support_complaints where id = :'c1'), 'open|true');
+select tst.expect_eq('admins alerted about the reply', (select count(*)::text from public.admin_notifications where title like 'New reply on:%'), '1');
+set role authenticated; select tst.as_user('{AD6}', 'authenticated');
+select tst.expect_eq('admin sees notes AND replies', (select count(*)::text from public.support_replies where complaint_id = :'c1'), '3');
+select tst.expect_eq('awaiting admin after user reply', (select awaiting_admin::text from public.admin_complaint_overview where id = :'c1'), 'true');
+select public.admin_complaint_status(:'c1', 'closed', 'Confirmed fixed by the user');
+select tst.expect_fail('closed is final (reply)', format('select public.admin_complaint_reply(%L,''x'')', :'c1'), 'complaint_closed');
+select tst.expect_fail('closed is final (status)', format('select public.admin_complaint_status(%L,''open'',''x'')', :'c1'), 'invalid_transition');
+select tst.expect_fail('closed is final (priority)', format('select public.admin_complaint_priority(%L,''low'')', :'c1'), 'invalid_transition');
+reset role; select tst.as_user('', '');
+set role authenticated; select tst.as_user('{CL1}', 'authenticated');
+select tst.expect_fail('user cannot reply to a closed request', format('select public.support_user_reply(%L,''hi'')', :'c1'), 'complaint_closed');
+reset role; select tst.as_user('', '');
+
+-- ===== history + audit =====
+set role authenticated; select tst.as_user('{AD6}', 'authenticated');
+select tst.expect_eq('history keeps every event', (select string_agg(event, ',' order by created_at, event) from public.support_history where complaint_id = :'c1' and event <> 'status_changed'), 'created,reply,priority_changed,note,user_reply');
+select tst.expect_eq('status history records from->to', (select count(*)::text from public.support_history where complaint_id = :'c1' and event = 'status_changed' and details->>'to' in ('in_progress','resolved','closed')), '3');
+select tst.expect_eq('audit log has the admin actions', (select count(*)::text from public.admin_audit_log where target_type = 'complaint' and target_id = :'c1'), '5');
+select tst.expect_eq('audit names the admin', (select count(distinct admin_email)::text || (array_agg(distinct admin_email))[1] from public.admin_audit_log where target_type = 'complaint'), '1admin6@t.test');
+reset role; select tst.as_user('{AD6}', 'authenticated');   -- RLS bypassed here: the trigger itself must refuse
+select tst.expect_fail('history trigger refuses updates', 'update public.support_history set note = ''x''', 'append-only');
+select tst.expect_fail('replies trigger refuses deletes', 'delete from public.support_replies', 'append-only');
+set role authenticated; select tst.as_user('{CL1}', 'authenticated');
+select tst.expect_eq('user sees no audit rows', (select count(*)::text from public.admin_audit_log), '0');
+reset role; select tst.as_user('', '');
+
+-- ===== announcements =====
+set role authenticated; select tst.as_user('{AD6}', 'authenticated');
+select tst.expect_fail('title required', 'select public.admin_send_announcement('' '',''Body'',''announcement'',''all_clients'')', 'title_invalid');
+select tst.expect_fail('message required', 'select public.admin_send_announcement(''Title'','' '',''announcement'',''all_clients'')', 'message_invalid');
+select tst.expect_fail('bad kind', 'select public.admin_send_announcement(''Title'',''Body'',''spam'',''all_clients'')', 'invalid_action');
+select tst.expect_fail('bad audience', 'select public.admin_send_announcement(''Title'',''Body'',''announcement'',''everyone'')', 'invalid_action');
+select tst.expect_fail('selected needs recipients', 'select public.admin_send_announcement(''Title'',''Body'',''announcement'',''selected'',''{}'')', 'no_recipients');
+select tst.expect_fail('selected rejects unknown users', 'select public.admin_send_announcement(''Title'',''Body'',''announcement'',''selected'',array[gen_random_uuid()])', 'recipient_invalid');
+select tst.expect_fail('selected rejects non-active users', 'select public.admin_send_announcement(''Title'',''Body'',''announcement'',''selected'',array[''{CL4}''::uuid])', 'recipient_invalid');
+select tst.expect_fail('schedule too far away', 'select public.admin_send_announcement(''Title'',''Body'',''announcement'',''all_clients'',null, now() + interval ''2 years'')', 'schedule_invalid');
+select (public.admin_send_announcement('Gym closed Monday', 'The gym is closed for maintenance.', 'important', 'all_clients'))->>'id' as a1 \gset
+select tst.expect_eq('all clients = active clients only (CL4 suspended)', (select recipient_count::text from public.announcements where id = :'a1'), (select count(*)::text from public.profiles where role = 'client' and account_status = 'active'));
+select tst.expect_eq('the suspended client was skipped', (select count(*)::text from public.user_notifications where announcement_id = :'a1' and user_id = '{CL4}'), '0');
+select (public.admin_send_announcement('Trainer update', 'New payout schedule.', 'update', 'all_trainers'))->>'recipients' as nt \gset
+select tst.expect_eq('all trainers = active trainer profiles', :'nt', (select count(*)::text from public.profiles where role = 'trainer' and account_status = 'active'));
+select (public.admin_send_announcement('Hello two', 'Just you two.', 'announcement', 'selected', array['{CL1}','{CL2}','{CL1}']::uuid[]))->>'recipients' as ns \gset
+select tst.expect_eq('selected de-duplicates recipients', :'ns', '2');
+select (public.admin_send_announcement('Next week', 'Scheduled note.', 'announcement', 'all_trainers', null, now() + interval '3 days'))->>'id' as a4 \gset
+select tst.expect_eq('scheduled state', (select state from public.admin_announcement_overview where id = :'a4'), 'scheduled');
+select tst.expect_eq('immediate state', (select state from public.admin_announcement_overview where id = :'a1'), 'sent');
+select tst.expect_eq('sent counts', (select sent_count || '/' || delivered_count || '/' || read_count from public.admin_announcement_overview where id = :'a1'), (select count(*) from public.profiles where role = 'client' and account_status = 'active') || '/0/0');
+reset role; select tst.as_user('', '');
+
+-- ===== users see announcements only when due; delivered / read tracking =====
+set role authenticated; select tst.as_user('{CL1}', 'authenticated');
+select tst.expect_eq('client sees due announcements only', (select count(*)::text from public.user_notifications where announcement_id is not null), '2');
+select tst.expect_eq('client sees nothing of the trainer announcement', (select count(*)::text from public.user_notifications where title = 'Trainer update'), '0');
+select public.notif_mark_delivered(array(select id from public.user_notifications where announcement_id is not null));
+select tst.expect_eq('delivered stamped', (select count(*)::text from public.user_notifications where delivered_at is not null and read_at is null), '2');
+select public.notif_mark_read(array(select id from public.user_notifications where title = 'Gym closed Monday'));
+select tst.expect_eq('read stamped', (select count(*)::text from public.user_notifications where read_at is not null), '1');
+select tst.as_user('{CL2}', 'authenticated');
+select tst.expect_eq('client cannot mark someone else''s notification', public.notif_mark_read(array(select id from public.user_notifications where user_id = '{CL1}'))::text, '0');
+reset role; select tst.as_user('', '');
+select tst.expect_eq('other client''s rows untouched', (select count(*)::text from public.user_notifications where user_id = '{CL1}' and read_at is not null), '1');
+set role authenticated; select tst.as_user('{AD6}', 'authenticated');
+select tst.expect_eq('admin sees tracking', (select sent_count || '/' || delivered_count || '/' || read_count from public.admin_announcement_overview where id = :'a1'), (select count(*) from public.profiles where role = 'client' and account_status = 'active') || '/1/1');
+select tst.expect_eq('scheduled announcement is not yet delivered to anyone', (select delivered_count::text from public.admin_announcement_overview where id = :'a4'), '0');
+select tst.expect_fail('sent announcements cannot be cancelled', format('select public.admin_cancel_announcement(%L)', :'a1'), 'not_cancellable');
+select public.admin_cancel_announcement(:'a4', 'Wrong week');
+select tst.expect_eq('cancel removes the pending deliveries', (select state || '|' || sent_count from public.admin_announcement_overview where id = :'a4'), 'cancelled|0');
+select tst.expect_fail('cannot cancel twice', format('select public.admin_cancel_announcement(%L)', :'a4'), 'not_cancellable');
+select tst.expect_eq('announcement actions are audited', (select string_agg(action, ',' order by created_at) from public.admin_audit_log where target_type = 'announcement'), 'announcement_sent,announcement_sent,announcement_sent,announcement_scheduled,announcement_cancelled');
+reset role; select tst.as_user('', '');
+
+-- ===== re-running the SQL file is harmless =====
+\ir phase6_support.sql
+select tst.expect_eq('data survives a re-run', (select count(*)::text from public.support_complaints), '13');
+\echo ALL PHASE 6 SQL CHECKS PASSED

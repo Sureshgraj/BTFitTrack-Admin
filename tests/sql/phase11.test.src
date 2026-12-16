@@ -1,0 +1,41 @@
+-- Phase 11 tests: trainer profile in the cloud + what clients can see of it + certificate rules. Rolled back at the end.
+-- Q1 client of QT, Q2 client of nobody, QT trainer (verified), QU trainer (pending), QA admin.
+\set ON_ERROR_STOP on
+\set QUIET on
+begin;
+insert into auth.users values ('{Q1}','q1@t.test'),('{Q2}','q2@t.test'),('{QT}','qt@t.test'),('{QU}','qu@t.test'),('{QA}','qa@t.test');
+insert into public.admin_users values ('{QA}');
+insert into public.profiles (id, full_name, email, role) values ('{Q1}','Q One','q1@t.test','client'),('{Q2}','Q Two','q2@t.test','client'),('{QT}','Trainer QT','qt@t.test','trainer'),('{QU}','Trainer QU','qu@t.test','trainer'),('{QA}','Admin','qa@t.test','trainer');
+insert into public.trainer_profiles (user_id, status, is_active) values ('{QT}','verified',true),('{QU}','pending',false);
+select tst.as_user('{QA}', 'authenticated'); set role authenticated; select public.admin_link_client('{Q1}','{QT}','t'); reset role;
+create function tst.n2(q text) returns text language plpgsql as $$ declare v text; begin execute q into v; return v; end $$;
+grant execute on function tst.n2(text) to public;
+
+set role authenticated; select tst.as_user('{QT}', 'authenticated');
+select tst.expect_eq('trainer saves the profile the admin sees', tst.affected('update public.trainer_profiles set speciality = ''Yoga, HIIT'', certification = ''ACE CPT'', phone = ''9999'', experience_years = 5, bio = ''Hello'', app_data = ''{"qual":"B.P.Ed","gym":"Body Co"}'' where user_id = ''{QT}'''), '1');
+select tst.expect_eq('trainer reads their own app data', tst.n2('select app_data->>''gym'' from public.trainer_profiles where user_id = ''{QT}'''), 'Body Co');
+select tst.expect_fail('oversized app data is refused', 'update public.trainer_profiles set app_data = jsonb_build_object(''x'', repeat(''a'', 150000)) where user_id = ''{QT}''', 'violates');
+select tst.expect_fail('trainer still cannot change their status', 'update public.trainer_profiles set status = ''suspended'' where user_id = ''{QT}''', '42501');
+select tst.expect_eq('trainer publishes the public profile to the client', tst.affected('insert into public.shared_items (client_id, trainer_id, kind, item_id, data) values (''{Q1}'',''{QT}'',''tprofile'',''tp'',''{"name":"Trainer QT","bio":"Hello"}'')'), '1');
+select tst.as_user('{Q1}', 'authenticated');
+select tst.expect_eq('the client reads their trainer''s public profile', tst.n2('select data->>''bio'' from public.shared_items where kind = ''tprofile'''), 'Hello');
+select tst.expect_eq('the client cannot edit it (0 rows)', tst.affected('update public.shared_items set data = ''{"bio":"hacked"}'' where kind = ''tprofile'''), '0');
+select tst.expect_eq('the client cannot read the trainer''s private row (0 rows)', tst.n2('select count(*) from public.trainer_profiles'), '0');
+select tst.as_user('{Q2}', 'authenticated');
+select tst.expect_eq('another client cannot see the public profile', tst.n2('select count(*) from public.shared_items where kind = ''tprofile'''), '0');
+select tst.as_user('{QU}', 'authenticated');
+select tst.expect_eq('another trainer cannot read the first trainer''s app data', tst.n2('select count(*) from public.trainer_profiles where user_id = ''{QT}'''), '0');
+select tst.expect_eq('a pending trainer can add a certificate record', tst.affected('insert into public.trainer_certificates (trainer_id, title, issuer, storage_path, file_name, mime_type, size_bytes) values (''{QU}'',''ACE'',''ACE'',''{QU}/1-ace.pdf'',''ace.pdf'',''application/pdf'',1000)'), '1');
+select tst.expect_fail('a certificate record cannot point into someone else''s folder', 'insert into public.trainer_certificates (trainer_id, title, storage_path) values (''{QU}'',''x'',''{QT}/steal.pdf'')', 'row-level security');
+select tst.expect_fail('a trainer cannot add a certificate for another trainer', 'insert into public.trainer_certificates (trainer_id, title, storage_path) values (''{QT}'',''x'',''{QT}/x.pdf'')', 'row-level security');
+select tst.expect_eq('a trainer sees only their own certificates', tst.n2('select count(*) from public.trainer_certificates'), '1');
+select tst.expect_eq('certificate records cannot be edited (0 rows)', tst.affected('update public.trainer_certificates set title = ''forged'''), '0');
+select tst.as_user('{QT}', 'authenticated');
+select tst.expect_eq('the other trainer cannot see that certificate', tst.n2('select count(*) from public.trainer_certificates'), '0');
+select tst.as_user('{Q1}', 'authenticated');
+select tst.expect_eq('a client cannot see certificates', tst.n2('select count(*) from public.trainer_certificates'), '0');
+select tst.as_user('{QA}', 'authenticated');
+select tst.expect_eq('the admin sees the certificate', tst.n2('select count(*) from public.trainer_certificates'), '1');
+reset role;
+\echo ALL PHASE 11 SQL CHECKS PASSED
+rollback;

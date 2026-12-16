@@ -1,0 +1,45 @@
+// Server-side protection tests against the mock Supabase.  Run: npm test
+import { boot, ok, summary } from './helpers.mjs';
+console.log('Access control');
+let s = await boot(54391, 5191);
+let r = await s.req('/'); ok(r.status === 302 && r.headers.get('location') === '/login', 'GET / without session redirects to /login');
+r = await s.req('/src/js/main.js'); ok(r.status === 401, 'dashboard JS is not served without a session');
+r = await s.req('/src/js/views/dashboard.js'); ok(r.status === 401, 'dashboard views are not served without a session');
+for (const p of ['/api/me', '/api/overview', '/api/list/clients']) { r = await s.req(p); ok(r.status === 401, `${p} → 401 without session`); }
+r = await s.req('/login'); ok(r.status === 200, 'login page is public');
+r = await s.req('/src/js/login-page.js'); ok(r.status === 200, 'login script is public');
+r = await s.req('/src/styles/tokens.css'); ok(r.status === 200, 'css is public');
+r = await s.login('admin@example.test', 'wrong'); ok(r.status === 401 && !r.headers.getSetCookie().length, 'wrong password → 401, no cookie');
+r = await s.login('client@example.test'); ok(r.status === 401 && !r.headers.getSetCookie().length, 'valid NON-admin account → 401, no cookie');
+ok(s.mock.log.logouts >= 1, 'non-admin Supabase session is revoked');
+r = await s.req('/api/login', { method: 'POST', headers: { Origin: 'https://evil.example' }, body: '{}' }); ok(r.status === 403, 'cross-origin POST rejected');
+console.log('Admin session');
+r = await s.login('admin@example.test'); ok(r.status === 200, 'admin login → 200');
+const ck = r.headers.getSetCookie(); ok(ck.length === 2 && ck.every(c => /HttpOnly/.test(c) && /SameSite=Strict/.test(c)), 'cookies are HttpOnly + SameSite=Strict');
+const C = { headers: { Cookie: s.cookieOf(r) } };
+r = await s.req('/', C); ok(r.status === 200 && /FitTrack Admin/.test(await r.text()), 'GET / with admin session → 200');
+r = await s.req('/src/js/main.js', C); ok(r.status === 200, 'dashboard JS served to admin');
+r = await s.req('/login', C); ok(r.status === 302, '/login redirects signed-in admin to /');
+for (const p of ['/.env', '/server.mjs', '/package.json', '/supabase/schema.sql', '/tests/mock-supabase.mjs', '/src/../server.mjs', '/%2e%2e/server.mjs']) { r = await s.req(p, C); ok(r.status === 404 || r.status === 400, `${p} not served (${r.status})`); }
+r = await s.req('/api/me', C); ok((await r.json()).email === 'admin@example.test', '/api/me returns admin email');
+const ov = await (await s.req('/api/overview', C)).json();
+ok(ov.stats.trainers.value === 7 && ov.stats.verified.value === 2 && ov.stats.pending.value === 2 && ov.stats.clients.value === 5 && ov.stats.posts.value === 6 && ov.stats.reports.value === 3, 'overview counts match data');
+ok(ov.activity.applications.rows[0].profiles.full_name === 'Pia Pending', 'trainer application includes profile');
+const l = await (await s.req('/api/list/reports?status=pending', C)).json(); ok(l.rows.length === 3 && l.total === 3, 'list filter by status works');
+r = await s.req('/api/list/secrets', C); ok(r.status === 404, 'unknown list rejected');
+r = await s.req('/api/me', { headers: { Cookie: 'ft_at=forged; ft_rt=forged' } }); ok(r.status === 401, 'forged cookies rejected');
+r = await s.req('/api/logout', { method: 'POST', ...C }); ok(r.headers.getSetCookie().every(c => /Max-Age=0/.test(c)), 'logout clears cookies');
+for (let i = 0; i < 12; i++) await s.login('admin@example.test', 'x'); r = await s.login('admin@example.test'); ok(r.status === 429, 'login rate-limited after repeated failures');
+s.done();
+console.log('Token refresh');
+s = await boot(54393, 5193, { ttl: 1 });
+r = await s.login('admin@example.test'); const C2 = { headers: { Cookie: s.cookieOf(r) } };
+await new Promise(r => setTimeout(r, 1500));
+r = await s.req('/api/me', C2); ok(r.status === 200 && r.headers.getSetCookie().length === 2, 'expired access token is refreshed transparently');
+s.done();
+console.log('Empty / missing data');
+s = await boot(54394, 5194, { empty: true }); r = await s.login('admin@example.test'); const C3 = { headers: { Cookie: s.cookieOf(r) } };
+const e = await (await s.req('/api/overview', C3)).json(); ok(Object.values(e.stats).every(v => v.value === 0), 'empty database → counts are 0 (not invented)'); ok(Object.values(e.activity).every(v => v.rows.length === 0), 'empty database → no activity rows'); s.done();
+s = await boot(54395, 5195, { missing: ['posts', 'reports'] }); r = await s.login('admin@example.test'); const C4 = { headers: { Cookie: s.cookieOf(r) } };
+const mi = await (await s.req('/api/overview', C4)).json(); ok(mi.stats.posts.value === null && mi.stats.posts.error === 'missing' && mi.stats.trainers.value === 7, 'missing table → null + "missing", other stats still load'); s.done();
+summary();

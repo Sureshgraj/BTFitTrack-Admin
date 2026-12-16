@@ -1,0 +1,159 @@
+-- Phase 4 tests. Tokens like {TA} are replaced with fixed UUIDs by run.sh's generator.
+\set ON_ERROR_STOP on
+\set QUIET on
+insert into auth.users values ('{ADM}','admin4@t.test'),('{TA}','ta@t.test'),('{TB}','tb@t.test'),('{TC}','tc@t.test'),('{TD}','td@t.test'),('{TE}','te@t.test'),
+ ('{C1}','c1@t.test'),('{C2}','c2@t.test'),('{C3}','c3@t.test'),('{C4}','c4@t.test');
+insert into public.admin_users values ('{ADM}');
+insert into public.profiles (id, full_name, email, role) values
+ ('{ADM}','Admin Four','admin4@t.test','client'),
+ ('{TA}','Trainer A','ta@t.test','trainer'),('{TB}','Trainer B','tb@t.test','trainer'),('{TC}','Trainer C','tc@t.test','trainer'),('{TD}','Trainer D','td@t.test','trainer'),('{TE}','Trainer E','te@t.test','trainer'),
+ ('{C1}','Client One','c1@t.test','client'),('{C2}','Client Two','c2@t.test','client'),('{C3}','Client Three','c3@t.test','client'),('{C4}','Client Four','c4@t.test','client');
+insert into public.trainer_profiles (user_id, speciality, status, is_active) values
+ ('{TA}','Yoga','verified',true),('{TB}','HIIT','verified',false),('{TC}','CrossFit','suspended',false),('{TD}','Pilates','pending',false),('{TE}','Strength','verified',true);
+update public.profiles set account_status = 'suspended' where id = '{C3}';
+-- stand-in for the apps' own profile policies, then everything Phase 4 adds is additive to them
+alter table public.profiles enable row level security;
+create policy app_profile_update on public.profiles for update to authenticated using (id = auth.uid());
+create policy app_profile_insert on public.profiles for insert to authenticated with check (id = auth.uid());
+grant all on all tables in schema public to anon, authenticated;
+grant all on all functions in schema public to authenticated;
+
+-- ===== who may call the functions =====
+set role anon; select tst.as_user('', 'anon');
+select tst.expect_fail('anon cannot call admin_client_action', 'select public.admin_client_action(''{C1}'',''suspend'',''x'')', 'permission denied');
+reset role; select tst.as_user('', '');
+set role authenticated; select tst.as_user('{C1}', 'authenticated');
+select tst.expect_fail('client cannot suspend anyone', 'select public.admin_client_action(''{C2}'',''suspend'',''x'')', 'not_admin');
+select tst.expect_fail('client cannot suspend THEMSELVES-or-others via RPC', 'select public.admin_client_action(''{C1}'',''activate'')', 'not_admin');
+select tst.expect_fail('client cannot link themselves to a trainer', 'select public.admin_link_client(''{C1}'',''{TA}'')', 'not_admin');
+select tst.as_user('{TA}', 'authenticated');
+select tst.expect_fail('trainer cannot assign clients to themselves', 'select public.admin_link_client(''{C2}'',''{TA}'')', 'not_admin');
+select tst.expect_fail('trainer cannot unlink', 'select public.admin_unlink_client(''{C2}'')', 'not_admin');
+reset role; select tst.as_user('', '');
+
+-- ===== client account actions =====
+set role authenticated; select tst.as_user('{ADM}', 'authenticated');
+select tst.expect_fail('suspend needs a note', 'select public.admin_client_action(''{C1}'',''suspend'')', 'note_required');
+select tst.expect_fail('deactivate needs a note', 'select public.admin_client_action(''{C1}'',''deactivate'','' '')', 'note_required');
+select tst.expect_eq('suspend', (public.admin_client_action('{C1}','suspend','Payment dispute'))->>'account_status', 'suspended');
+select tst.expect_fail('cannot suspend twice', 'select public.admin_client_action(''{C1}'',''suspend'',''x'')', 'invalid_transition');
+select tst.expect_fail('cannot activate an active client', 'select public.admin_client_action(''{C2}'',''activate'')', 'invalid_transition');
+select tst.expect_eq('activate (note optional)', (public.admin_client_action('{C1}','activate'))->>'account_status', 'active');
+select tst.expect_fail('unknown action', 'select public.admin_client_action(''{C1}'',''delete'')', 'invalid_action');
+select tst.expect_fail('unknown client', 'select public.admin_client_action(gen_random_uuid(),''activate'')', 'client_not_found');
+select tst.expect_fail('cannot use client action on a TRAINER', 'select public.admin_client_action(''{TA}'',''suspend'',''x'')', 'client_not_found');
+select tst.expect_fail('admin cannot act on own account', 'select public.admin_client_action(''{ADM}'',''suspend'',''x'')', 'self_action');
+select tst.expect_fail('over-long note', format('select public.admin_client_action(''{C1}'',''suspend'',%L)', repeat('x', 1001)), 'note_too_long');
+select tst.expect_eq('audit: client actions logged with admin + transition', (select count(*)::text from public.admin_audit_log where target_id = '{C1}' and admin_email = 'admin4@t.test' and action in ('client_suspend','client_activate')), '2');
+select tst.expect_eq('audit: details+note stored', (select (details->>'from') || '>' || (details->>'to') || ':' || note from public.admin_audit_log where action = 'client_suspend' and target_id = '{C1}'), 'active>suspended:Payment dispute');
+reset role; select tst.as_user('', '');
+
+-- ===== linking rules =====
+set role authenticated; select tst.as_user('{ADM}', 'authenticated');
+select tst.expect_eq('assign client to approved+active trainer', (public.admin_link_client('{C2}','{TA}','initial match'))->>'action', 'link_assign');
+select tst.expect_fail('cannot assign twice to the same trainer', 'select public.admin_link_client(''{C2}'',''{TA}'')', 'already_linked');
+select tst.expect_fail('cannot link to verified-but-not-activated trainer', 'select public.admin_link_client(''{C4}'',''{TB}'')', 'trainer_not_active');
+select tst.expect_fail('cannot link to SUSPENDED trainer', 'select public.admin_link_client(''{C4}'',''{TC}'')', 'trainer_not_verified');
+select tst.expect_fail('cannot link to PENDING (unverified) trainer', 'select public.admin_link_client(''{C4}'',''{TD}'')', 'trainer_not_verified');
+select tst.expect_fail('cannot link to unknown trainer', 'select public.admin_link_client(''{C4}'',gen_random_uuid())', 'trainer_not_found');
+select tst.expect_fail('cannot link a suspended client', 'select public.admin_link_client(''{C3}'',''{TA}'')', 'client_not_active');
+select tst.expect_fail('cannot link a trainer as if they were a client', 'select public.admin_link_client(''{TA}'',''{TE}'')', 'client_not_found');
+select tst.expect_eq('reassign to another trainer', (public.admin_link_client('{C2}','{TE}','better schedule'))->>'action', 'link_reassign');
+select tst.expect_eq('exactly one ACTIVE link per client', (select count(*)::text from public.client_trainer_links where client_id = '{C2}' and ended_at is null), '1');
+select tst.expect_eq('relationship history kept (2 rows)', (select count(*)::text from public.client_trainer_links where client_id = '{C2}'), '2');
+select tst.expect_eq('old link closed as reassigned by admin', (select ended_reason || ':' || ended_by_email from public.client_trainer_links where client_id = '{C2}' and trainer_id = '{TA}'), 'reassigned:admin4@t.test');
+select tst.expect_eq('new link points at new trainer, stamped', (select trainer_id::text || ':' || assigned_by_email from public.client_trainer_links where client_id = '{C2}' and ended_at is null), '{TE}:admin4@t.test');
+select tst.expect_eq('unlink', (public.admin_unlink_client('{C2}','client paused'))->>'unlinked', 'true');
+select tst.expect_fail('unlink when not linked', 'select public.admin_unlink_client(''{C2}'')', 'not_linked');
+select tst.expect_eq('history still there after unlink', (select string_agg(coalesce(ended_reason, 'active'), ',' order by started_at) from public.client_trainer_links where client_id = '{C2}'), 'reassigned,unlinked');
+select tst.expect_eq('audit: assign, reassign, unlink logged', (select string_agg(action, ',' order by created_at) from public.admin_audit_log where target_id = '{C2}'), 'link_assign,link_reassign,link_unlink');
+select tst.expect_eq('audit: reassign records both trainers', (select (details->>'from_trainer') || '>' || (details->>'to_trainer') from public.admin_audit_log where action = 'link_reassign'), '{TA}>{TE}');
+-- deactivating a linked client closes the link
+select public.admin_link_client('{C4}','{TA}');
+select tst.expect_eq('deactivate client', (public.admin_client_action('{C4}','deactivate','Account closed on request'))->>'links_ended', '1');
+select tst.expect_eq('link closed as client_deactivated', (select ended_reason from public.client_trainer_links where client_id = '{C4}'), 'client_deactivated');
+select tst.expect_eq('audit: link end on deactivate logged', (select count(*)::text from public.admin_audit_log where action = 'link_end_on_deactivate' and target_id = '{C4}'), '1');
+select public.admin_client_action('{C4}','activate');
+reset role; select tst.as_user('', '');
+select tst.expect_fail('DB itself refuses a 2nd active link for a client', 'insert into public.client_trainer_links (client_id, trainer_id) values (''{C1}'',''{TA}''),(''{C1}'',''{TE}'')', 'one_active_trainer_per_client');
+-- Phase 3 decisions reach the same audit log
+set role authenticated; select tst.as_user('{ADM}', 'authenticated');
+select public.admin_trainer_action('{TD}', 'approve', 'ok');
+select tst.expect_eq('audit: Phase 3 trainer decision mirrored', (select action || ':' || target_label from public.admin_audit_log where target_type = 'trainer' and target_id = '{TD}'), 'trainer_approve:Trainer D');
+-- admins cannot bypass the functions
+select tst.expect_fail('admin cannot insert links directly', 'insert into public.client_trainer_links (client_id, trainer_id) values (''{C1}'',''{TA}'')', 'row-level security');
+select tst.expect_fail('admin cannot forge audit rows', 'insert into public.admin_audit_log (action, target_type) values (''client_suspend'',''client'')', 'row-level security');
+select tst.expect_eq('admin cannot edit audit rows (0 rows)', tst.affected('update public.admin_audit_log set note = ''tampered'''), '0');
+select tst.expect_eq('admin cannot delete audit rows (0 rows)', tst.affected('delete from public.admin_audit_log'), '0');
+select tst.expect_eq('admin direct UPDATE of a client status blocked (0 rows)', tst.affected('update public.profiles set account_status = ''suspended'' where id = ''{C1}'''), '0');
+reset role; select tst.as_user('', '');
+
+-- ===== people cannot change their own status =====
+set role authenticated; select tst.as_user('{C1}', 'authenticated');
+select tst.expect_fail('client cannot change own account_status', 'update public.profiles set account_status = ''suspended'' where id = auth.uid()', 'Only admins');
+update public.profiles set full_name = 'Client One Renamed' where id = auth.uid();
+select tst.expect_eq('client CAN edit normal profile fields', (select full_name from public.profiles where id = auth.uid()), 'Client One Renamed');
+reset role; select tst.as_user('', '');
+update public.profiles set account_status = 'suspended' where id = '{C3}';
+set role authenticated; select tst.as_user('{C3}', 'authenticated');
+select tst.expect_fail('suspended client cannot un-suspend themselves', 'update public.profiles set account_status = ''active'' where id = auth.uid()', 'Only admins');
+reset role; select tst.as_user('', '');
+insert into auth.users values ('{C5}','c5@t.test');
+set role authenticated; select tst.as_user('{C5}', 'authenticated');
+insert into public.profiles (id, full_name, email, role, account_status) values ('{C5}','Client Five','c5@t.test','client','suspended');
+select tst.expect_eq('self-inserted profile cannot start non-active', (select account_status from public.profiles where id = auth.uid()), 'active');
+reset role; select tst.as_user('', '');
+
+-- ===== RLS: trainers see only assigned clients, clients only themselves =====
+-- state: C1 active unlinked, C2 unlinked (history), C3 suspended, C4 active (history), C5 active.  Link: C1->TA, C5->TE, C3->TA (suspended client), C2->TC then TC is suspended trainer
+insert into public.client_trainer_links (client_id, trainer_id) values ('{C1}','{TA}'),('{C5}','{TE}'),('{C3}','{TA}'),('{C2}','{TC}');
+set role authenticated; select tst.as_user('{TA}', 'authenticated');
+select tst.expect_eq('trainer A sees only their active, active-account client (C1)', (select string_agg(id::text, ',') from public.profiles where role = 'client'), '{C1}');
+select tst.expect_eq('trainer A cannot read another trainer''s client', (select count(*)::text from public.profiles where id = '{C5}'), '0');
+select tst.expect_eq('trainer A sees only own ACTIVE links (not history)', (select count(*)::text from public.client_trainer_links), '2');
+select tst.expect_eq('is_assigned_trainer true for assigned', public.is_assigned_trainer('{C1}')::text, 'true');
+select tst.expect_eq('is_assigned_trainer false for other trainer''s client', public.is_assigned_trainer('{C5}')::text, 'false');
+select tst.expect_eq('is_assigned_trainer false when client suspended', public.is_assigned_trainer('{C3}')::text, 'false');
+select tst.as_user('{TC}', 'authenticated');
+select tst.expect_eq('SUSPENDED trainer sees no clients', (select count(*)::text from public.profiles where role = 'client'), '0');
+select tst.as_user('{TE}', 'authenticated');
+select tst.expect_eq('trainer E sees only C5', (select string_agg(id::text, ',') from public.profiles where role = 'client'), '{C5}');
+select tst.expect_eq('trainer cannot write links (0 rows)', tst.affected('update public.client_trainer_links set ended_at = now()'), '0');
+select tst.expect_fail('trainer cannot insert links', 'insert into public.client_trainer_links (client_id, trainer_id) values (''{C1}'',''{TE}'')', 'row-level security');
+select tst.as_user('{C2}', 'authenticated');
+select tst.expect_eq('client sees only own profile', (select string_agg(id::text, ',') from public.profiles), '{C2}');
+select tst.expect_eq('client sees own link history only', (select count(*)::text from public.client_trainer_links), '3');
+select tst.expect_eq('client cannot read audit log', (select count(*)::text from public.admin_audit_log), '0');
+select tst.expect_eq('client via overview view is closed to non-admins (Phase 8 gate)', (select count(*)::text from public.admin_client_overview), '0');
+select tst.as_user('{ADM}', 'authenticated');
+select tst.expect_eq('admin sees all clients through the view', (select count(*)::text from public.admin_client_overview), '6');
+select tst.expect_eq('overview shows the assigned trainer name', (select trainer_name from public.admin_client_overview where id = '{C5}'), 'Trainer E');
+select tst.expect_eq('overview: unassigned client has null trainer', (select (trainer_id is null)::text from public.admin_client_overview where id = '{C4}'), 'true');
+select tst.expect_eq('trainer overview client_count counts ACTIVE links', (select client_count::text from public.admin_trainer_overview where user_id = '{TA}'), '2');
+reset role; select tst.as_user('', '');
+
+-- ===== pattern for private fitness data (test-only table using the template from phase4_clients.sql) =====
+create table public.test_fitness (id uuid primary key default gen_random_uuid(), client_id uuid not null, data text);
+alter table public.test_fitness enable row level security;
+create policy "client owns" on public.test_fitness for all to authenticated using (client_id = auth.uid() and public.is_account_active(auth.uid())) with check (client_id = auth.uid() and public.is_account_active(auth.uid()));
+create policy "assigned trainer reads" on public.test_fitness for select to authenticated using (public.is_assigned_trainer(client_id));
+grant all on public.test_fitness to authenticated;
+insert into public.test_fitness (client_id, data) values ('{C1}','c1 weights'),('{C5}','c5 weights'),('{C3}','c3 weights');
+set role authenticated; select tst.as_user('{C1}', 'authenticated');
+select tst.expect_eq('client reads only OWN fitness data', (select string_agg(data, ',') from public.test_fitness), 'c1 weights');
+insert into public.test_fitness (client_id, data) values ('{C1}', 'c1 run');
+select tst.expect_fail('client cannot write data for someone else', 'insert into public.test_fitness (client_id, data) values (''{C5}'', ''x'')', 'row-level security');
+select tst.as_user('{TA}', 'authenticated');
+select tst.expect_eq('assigned trainer reads assigned client''s data', (select count(*)::text from public.test_fitness), '2');
+select tst.expect_eq('assigned trainer cannot read other clients'' data', (select count(*)::text from public.test_fitness where client_id = '{C5}'), '0');
+select tst.expect_eq('assigned trainer cannot edit client data (0 rows)', tst.affected('update public.test_fitness set data = ''x'''), '0');
+select tst.as_user('{TB}', 'authenticated');
+select tst.expect_eq('unassigned trainer sees nothing', (select count(*)::text from public.test_fitness), '0');
+select tst.as_user('{TC}', 'authenticated');
+select tst.expect_eq('suspended trainer sees nothing', (select count(*)::text from public.test_fitness), '0');
+select tst.as_user('{C3}', 'authenticated');
+select tst.expect_eq('SUSPENDED client cannot read even their own data', (select count(*)::text from public.test_fitness), '0');
+select tst.as_user('{ADM}', 'authenticated');
+select tst.expect_eq('ADMIN cannot read private fitness data', (select count(*)::text from public.test_fitness), '0');
+reset role; select tst.as_user('', '');
+\echo ALL PHASE 4 SQL CHECKS PASSED

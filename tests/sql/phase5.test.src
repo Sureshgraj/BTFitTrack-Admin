@@ -1,0 +1,208 @@
+-- Phase 5 tests (community). Tokens like {M1} are replaced with fixed UUIDs by gen.py.
+\set ON_ERROR_STOP on
+\set QUIET on
+insert into auth.users values ('{AD5}','admin5@t.test'),('{TR5}','tr5@t.test'),('{M1}','m1@t.test'),('{M2}','m2@t.test'),('{M3}','m3@t.test'),('{M4}','m4@t.test'),('{M5}','m5@t.test');
+insert into public.admin_users values ('{AD5}');
+insert into public.profiles (id, full_name, email, role) values
+ ('{AD5}','Admin Five','admin5@t.test','trainer'),('{TR5}','Trainer Five','tr5@t.test','trainer'),
+ ('{M1}','Member One','m1@t.test','client'),('{M2}','Member Two','m2@t.test','client'),('{M3}','Member Three','m3@t.test','client'),('{M4}','Member Four','m4@t.test','client'),('{M5}','Member Five','m5@t.test','client');
+update public.profiles set account_status = 'deactivated' where id = '{M5}';
+insert into public.posts (id, author_id, content) values ('{P1}','{M1}','Day 30 streak!'),('{P2}','{M2}','Buy cheap pills here'),('{P3}','{M1}','Unreported post'),('{P4}','{TR5}','A trainer post');
+insert into public.post_comments (id, post_id, author_id, content) values ('{K1}','{P1}','{M2}','Nice work'),('{K2}','{P1}','{M3}','Rude comment');
+insert into public.post_likes (post_id, user_id) values ('{P1}','{M2}'),('{P1}','{M3}'),('{P2}','{M1}');
+insert into public.post_images (post_id, storage_path, mime_type) values ('{P1}','{M1}/a.png','image/png');
+-- stand-in for the apps' own (permissive) policies: they must NOT be able to open the community to trainers
+create policy app_posts_all on public.posts for all to authenticated using (true) with check (true);
+grant all on all tables in schema public to anon, authenticated;
+grant all on all functions in schema public to authenticated;
+
+-- ===== who may call the functions =====
+set role anon; select tst.as_user('', 'anon');
+select tst.expect_fail('anon cannot moderate', 'select public.admin_moderate_content(''post'',''{P1}'',''remove'',''x'')', 'permission denied');
+reset role; select tst.as_user('', '');
+set role authenticated; select tst.as_user('{M1}', 'authenticated');
+select tst.expect_fail('client cannot remove content', 'select public.admin_moderate_content(''post'',''{P2}'',''remove'',''x'')', 'not_admin');
+select tst.expect_fail('client cannot suspend members', 'select public.admin_member_action(''{M2}'',''suspend'',''x'')', 'not_admin');
+select tst.expect_fail('client cannot resolve reports', 'select public.admin_resolve_report(gen_random_uuid(),''dismiss'')', 'not_admin');
+select tst.expect_fail('client cannot create groups', 'select public.admin_group_save(null,''Mine'')', 'not_admin');
+select tst.expect_fail('client cannot add group members', 'select public.admin_group_member(gen_random_uuid(),''{M1}'',''add'')', 'not_admin');
+select tst.as_user('{TR5}', 'authenticated');
+select tst.expect_fail('trainer cannot moderate', 'select public.admin_moderate_content(''post'',''{P2}'',''remove'',''x'')', 'not_admin');
+select tst.expect_fail('trainer cannot delete groups', 'select public.admin_group_delete(gen_random_uuid(),''x'')', 'not_admin');
+reset role; select tst.as_user('', '');
+
+-- ===== community is CLIENT-ONLY (RLS) =====
+set role authenticated; select tst.as_user('{TR5}', 'authenticated');
+select tst.expect_eq('trainer sees NO posts even with a permissive app policy', (select count(*)::text from public.posts), '0');
+select tst.expect_eq('trainer sees no comments', (select count(*)::text from public.post_comments), '0');
+select tst.expect_eq('trainer sees no likes', (select count(*)::text from public.post_likes), '0');
+select tst.expect_eq('trainer sees no reports', (select count(*)::text from public.reports), '0');
+select tst.expect_eq('trainer sees no groups', (select count(*)::text from public.community_groups), '0');
+select tst.expect_eq('trainer sees no admin views', (select count(*)::text from public.admin_post_overview), '0');
+select tst.expect_eq('trainer sees no moderation history', (select count(*)::text from public.moderation_log), '0');
+select tst.expect_fail('trainer cannot post to the community', 'insert into public.posts (author_id, content) values (''{TR5}'', ''hi'')', 'row-level security');
+select tst.expect_fail('trainer cannot comment', 'insert into public.post_comments (post_id, author_id, content) values (''{P1}'', ''{TR5}'', ''hi'')', 'row-level security');
+select tst.expect_fail('trainer cannot file a community report', 'insert into public.reports (reporter_id, target_type, target_id, reason) values (''{TR5}'', ''post'', ''{P1}'', ''x'')', 'row-level security');
+select tst.as_user('{M5}', 'authenticated');
+select tst.expect_eq('deactivated client sees nothing', (select count(*)::text from public.posts), '0');
+select tst.as_user('{M1}', 'authenticated');
+select tst.expect_eq('active client sees published client posts (the trainer-authored post stays hidden)', (select count(*)::text from public.posts), '3');
+select tst.expect_eq('client sees comments', (select count(*)::text from public.post_comments), '2');
+select tst.expect_eq('client cannot read the moderation history', (select count(*)::text from public.moderation_log), '0');
+select tst.expect_eq('client cannot read admin views', (select count(*)::text from public.admin_member_overview), '0');
+select tst.expect_fail('client cannot post as someone else', 'insert into public.posts (author_id, content) values (''{M2}'', ''fake'')', 'row-level security');
+select tst.expect_fail('client cannot change own community status', 'update public.profiles set community_status = ''blocked'' where id = ''{M1}''', 'Only admins can change community status');
+reset role; select tst.as_user('', '');
+
+-- ===== triggers on content written by clients =====
+set role authenticated; select tst.as_user('{M1}', 'authenticated');
+select tst.expect_fail('author cannot mark own post removed', 'update public.posts set status = ''removed'' where id = ''{P1}''', 'Only admins can moderate content');
+insert into public.posts (id, author_id, content, status) values ('d5000000-0000-0000-0000-0000000000f1', '{M1}', 'sneaky', 'removed');
+select tst.expect_eq('new posts are forced to published', (select status from public.posts where id = 'd5000000-0000-0000-0000-0000000000f1'), 'published');
+select tst.expect_eq('unreported own post CAN be deleted by its author', tst.affected('delete from public.posts where id = ''d5000000-0000-0000-0000-0000000000f1'''), '1');
+-- reports: always pending, reporter fixed, cannot target yourself, cannot be edited/deleted
+select tst.as_user('{M2}', 'authenticated');
+insert into public.reports (reporter_id, target_type, target_id, reason, status, moderation_note) values ('{M2}', 'comment', '{K2}', 'Harassment', 'resolved', 'self-approved') returning id as rk \gset
+insert into public.reports (reporter_id, target_type, target_id, reason) values ('{M2}', 'post', '{P1}', 'Spam') returning id as rp1 \gset
+select tst.expect_eq('filed report is forced to pending and notes cleared', (select status || '/' || coalesce(moderation_note, '-') from public.reports where id = :'rk'), 'pending/-');
+select tst.expect_eq('report knows the reported user (comment author)', (select target_user_id::text from public.reports where id = :'rk'), '{M3}');
+select tst.expect_eq('report knows the reported user (post author)', (select target_user_id::text from public.reports where id = :'rp1'), '{M1}');
+select tst.expect_fail('cannot report yourself', 'insert into public.reports (reporter_id, target_type, target_id, reason) values (''{M2}'', ''post'', ''{P2}'', ''x'')', 'cannot_report_self');
+select tst.expect_fail('cannot file a report in someone else''s name', 'insert into public.reports (reporter_id, target_type, target_id, reason) values (''{M3}'', ''post'', ''{P2}'', ''x'')', 'row-level security');
+select tst.expect_eq('reporter cannot edit a report (0 rows)', tst.affected('update public.reports set status = ''dismissed'''), '0');
+select tst.as_user('{M1}', 'authenticated');
+select tst.expect_eq('others cannot read someone else''s reports', (select count(*)::text from public.reports), '0');
+reset role; select tst.as_user('', '');
+insert into public.reports (reporter_id, target_type, target_id, reason) values ('{M1}', 'post', '{P2}', 'Spam link') returning id as rp2 \gset
+insert into public.reports (reporter_id, target_type, target_id, reason) values ('{M3}', 'user', '{M2}', 'Abusive DMs') returning id as ru \gset
+
+-- ===== reported content cannot be hard-deleted =====
+set role authenticated; select tst.as_user('{M1}', 'authenticated');
+select tst.expect_fail('author cannot delete a REPORTED post', 'delete from public.posts where id = ''{P1}''', 'protected_content');
+select tst.as_user('{M3}', 'authenticated');
+select tst.expect_fail('author cannot delete a REPORTED comment', 'delete from public.post_comments where id = ''{K2}''', 'protected_content');
+select tst.as_user('{M2}', 'authenticated');
+select tst.expect_eq('reporter cannot delete a report (no delete policy: 0 rows)', tst.affected(format('delete from public.reports where id = %L', :'rk')), '0');
+reset role; select tst.as_user('', '');
+
+-- a published post written by a trainer (legacy data) is invisible to clients
+reset role; select tst.as_user('', '');
+set role authenticated; select tst.as_user('{M1}', 'authenticated');
+select tst.expect_eq('clients do not see trainer-authored posts', (select count(*)::text from public.posts where id = '{P4}'), '0');
+select tst.expect_eq('clients still see other clients posts', (select count(*)::text from public.posts where id = '{P2}'), '1');
+reset role; select tst.as_user('', '');
+
+-- ===== content moderation =====
+set role authenticated; select tst.as_user('{AD5}', 'authenticated');
+select tst.expect_fail('removal needs a note', 'select public.admin_moderate_content(''post'',''{P2}'',''remove'')', 'note_required');
+select tst.expect_fail('unknown content', 'select public.admin_moderate_content(''post'',gen_random_uuid(),''remove'',''x'')', 'content_not_found');
+select tst.expect_fail('trainer-authored content cannot be moderated here', 'select public.admin_moderate_content(''post'',''{P4}'',''remove'',''x'')', 'content_not_found');
+select tst.expect_fail('unknown type', 'select public.admin_moderate_content(''user'',''{P2}'',''remove'',''x'')', 'invalid_action');
+select tst.expect_fail('note too long', format('select public.admin_moderate_content(''post'',''{P2}'',''remove'',%L)', repeat('x', 1001)), 'note_too_long');
+select tst.expect_eq('remove post', (public.admin_moderate_content('post','{P2}','remove','Spam / scam'))->>'status', 'removed');
+select tst.expect_eq('the open report on that post was closed with it', (select status || '/' || action_taken from public.reports where id = :'rp2'), 'resolved/remove_content');
+select tst.expect_eq('content is KEPT (soft removal): row still there', (select count(*)::text from public.posts where id = '{P2}'), '1');
+select tst.expect_eq('removal recorded with snapshot, admin and note', (select content_snapshot || '|' || admin_email || '|' || note from public.moderation_log where action = 'post_removed' and target_id = '{P2}'), 'Buy cheap pills here|admin5@t.test|Spam / scam');
+select tst.expect_fail('cannot remove twice', 'select public.admin_moderate_content(''post'',''{P2}'',''remove'',''x'')', 'invalid_transition');
+select tst.expect_fail('cannot restore what is not removed', 'select public.admin_moderate_content(''post'',''{P1}'',''restore'')', 'invalid_transition');
+select tst.as_user('{M2}', 'authenticated');
+select tst.expect_fail('author cannot edit a removed post (trigger, even with a permissive app policy)', 'update public.posts set content = ''changed'' where id = ''{P2}''', 'content_removed');
+select tst.expect_fail('author cannot hard-delete a removed post', 'delete from public.posts where id = ''{P2}''', 'protected_content');
+select tst.as_user('{M1}', 'authenticated');
+select tst.expect_eq('other clients no longer see the removed post', (select count(*)::text from public.posts where id = '{P2}'), '0');
+select tst.as_user('{M2}', 'authenticated');
+select tst.expect_eq('the author still sees their own removed post', (select count(*)::text from public.posts where id = '{P2}'), '1');
+select tst.as_user('{AD5}', 'authenticated');
+select tst.expect_eq('restore post', (public.admin_moderate_content('post','{P2}','restore','Reviewed again'))->>'status', 'published');
+select tst.expect_eq('restore recorded', (select count(*)::text from public.moderation_log where action = 'post_restored' and target_id = '{P2}'), '1');
+select tst.expect_eq('remove comment', (public.admin_moderate_content('comment','{K2}','remove','Harassment'))->>'status', 'removed');
+select tst.expect_eq('comment report closed', (select status from public.reports where id = :'rk'), 'resolved');
+select tst.expect_eq('removed comments no longer count', (select comment_count::text from public.admin_post_overview where id = '{P1}'), '1');
+select tst.expect_eq('restore comment', (public.admin_moderate_content('comment','{K2}','restore'))->>'status', 'published');
+
+-- ===== reports workflow =====
+reset role; select tst.as_user('', '');
+insert into public.reports (reporter_id, target_type, target_id, reason) values ('{M3}', 'post', '{P1}', 'Misleading') returning id as rp3 \gset
+set role authenticated; select tst.as_user('{AD5}', 'authenticated');
+select tst.expect_eq('review moves to reviewing', (public.admin_resolve_report(:'rp3','review','Looking into it'))->>'status', 'reviewing');
+select tst.expect_fail('cannot start a review twice', format('select public.admin_resolve_report(%L,''review'')', :'rp3'), 'invalid_transition');
+select tst.expect_fail('actions need a moderation note', format('select public.admin_resolve_report(%L,''warn_user'')', :'rp3'), 'note_required');
+select tst.expect_fail('unknown decision', format('select public.admin_resolve_report(%L,''ban_forever'',''x'')', :'rp3'), 'invalid_action');
+select tst.expect_fail('remove_content does not apply to a user report', format('select public.admin_resolve_report(%L,''remove_content'',''x'')', :'ru'), 'not_applicable');
+select tst.expect_eq('warn the reported member', (public.admin_resolve_report(:'rp3','warn_user','First warning: misleading claims'))->>'status', 'resolved');
+select tst.expect_eq('warning counted on the member', (select warning_count::text from public.admin_member_overview where id = '{M1}'), '1');
+select tst.expect_eq('report keeps note, admin and action', (select moderation_note || '|' || reviewed_by_email || '|' || action_taken from public.reports where id = :'rp3'), 'First warning: misleading claims|admin5@t.test|warn_user');
+select tst.expect_fail('closed reports cannot be changed', format('select public.admin_resolve_report(%L,''dismiss'')', :'rp3'), 'report_closed');
+select tst.expect_eq('dismiss a report (note optional)', (public.admin_resolve_report(:'rp1','dismiss'))->>'status', 'dismissed');
+select tst.expect_eq('suspend via report', (public.admin_resolve_report(:'ru','suspend_user','Abusive messages'))->>'status', 'resolved');
+select tst.expect_eq('member is now suspended', (select community_status from public.profiles where id = '{M2}'), 'suspended');
+select tst.expect_eq('report history of the user', (select report_count::text || '/' || open_report_count from public.admin_member_overview where id = '{M2}'), '2/0');
+reset role; select tst.as_user('', '');
+
+-- a suspended member loses community access immediately, and cannot undo it
+set role authenticated; select tst.as_user('{M2}', 'authenticated');
+select tst.expect_eq('suspended member sees no posts', (select count(*)::text from public.posts), '0');
+select tst.expect_fail('suspended member cannot post', 'insert into public.posts (author_id, content) values (''{M2}'', ''still here'')', 'row-level security');
+select tst.expect_fail('suspended member cannot reactivate themselves', 'update public.profiles set community_status = ''active'' where id = ''{M2}''', 'Only admins can change community status');
+select tst.as_user('{AD5}', 'authenticated');
+select tst.expect_fail('suspend needs a note', 'select public.admin_member_action(''{M3}'',''suspend'')', 'note_required');
+select tst.expect_fail('warn needs a note', 'select public.admin_member_action(''{M3}'',''warn'')', 'note_required');
+select tst.expect_eq('block', (public.admin_member_action('{M2}','block','Repeat offender'))->>'community_status', 'blocked');
+select tst.expect_fail('cannot block twice', 'select public.admin_member_action(''{M2}'',''block'',''x'')', 'invalid_transition');
+select tst.expect_fail('cannot reactivate an active member', 'select public.admin_member_action(''{M3}'',''reactivate'')', 'invalid_transition');
+select tst.expect_eq('reactivate (note optional)', (public.admin_member_action('{M2}','reactivate'))->>'community_status', 'active');
+select tst.expect_fail('admin cannot act on their own account', 'select public.admin_member_action(''{AD5}'',''suspend'',''x'')', 'self_action');
+select tst.expect_fail('trainers are not community members', 'select public.admin_member_action(''{TR5}'',''suspend'',''x'')', 'member_not_found');
+select tst.expect_eq('moderation history lists member actions with admin details', (select count(*)::text from public.moderation_log where target_user_id = '{M2}' and admin_email = 'admin5@t.test'), '6');
+reset role; select tst.as_user('', '');
+
+-- ===== groups =====
+set role authenticated; select tst.as_user('{AD5}', 'authenticated');
+select (public.admin_group_save(null, 'Morning Runners', 'Early birds'))->>'id' as g1 \gset
+select tst.expect_fail('duplicate name (case-insensitive)', 'select public.admin_group_save(null, ''  morning runners '')', 'name_taken');
+select tst.expect_fail('name too short', 'select public.admin_group_save(null, ''x'')', 'name_invalid');
+select tst.expect_fail('description too long', format('select public.admin_group_save(null, ''Long'', %L)', repeat('x', 501)), 'description_too_long');
+select tst.expect_fail('edit unknown group', 'select public.admin_group_save(gen_random_uuid(), ''Ghost'')', 'group_not_found');
+select public.admin_group_save(:'g1', 'Dawn Runners', 'Early birds only');
+select tst.expect_eq('group edited', (select name from public.community_groups where id = :'g1'), 'Dawn Runners');
+select tst.expect_eq('edit logged with old name', (select details->>'old_name' from public.moderation_log where action = 'group_edited' and target_id = :'g1'::uuid), 'Morning Runners');
+select tst.expect_eq('add member', (public.admin_group_member(:'g1', '{M1}', 'add'))->>'ok', 'true');
+select tst.expect_fail('already a member', format('select public.admin_group_member(%L, ''{M1}'', ''add'')', :'g1'), 'already_member');
+select tst.expect_fail('deactivated client is not eligible', format('select public.admin_group_member(%L, ''{M5}'', ''add'')', :'g1'), 'member_not_eligible');
+select tst.expect_fail('trainers cannot join groups', format('select public.admin_group_member(%L, ''{TR5}'', ''add'')', :'g1'), 'member_not_found');
+select public.admin_group_member(:'g1', '{M3}', 'add');
+select tst.expect_eq('member count in overview', (select member_count::text from public.admin_group_overview where id = :'g1'), '2');
+select tst.expect_eq('remove member', (public.admin_group_member(:'g1', '{M3}', 'remove'))->>'ok', 'true');
+select tst.expect_fail('not a member', format('select public.admin_group_member(%L, ''{M3}'', ''remove'')', :'g1'), 'not_member');
+reset role; update public.posts set group_id = :'g1' where id in ('{P1}','{P3}'); set role authenticated; select tst.as_user('{AD5}', 'authenticated');
+select tst.expect_fail('deleting a group needs a note', format('select public.admin_group_delete(%L)', :'g1'), 'note_required');
+select tst.expect_eq('delete group reports kept posts', (public.admin_group_delete(:'g1', 'Inactive group'))->>'posts_kept', '2');
+select tst.expect_eq('posts survive group deletion', (select count(*)::text from public.posts where id in ('{P1}','{P3}') and group_id is null), '2');
+select tst.expect_eq('memberships went with the group', (select count(*)::text from public.group_members where group_id = :'g1'), '0');
+select tst.expect_eq('deletion logged with snapshot', (select target_label || '|' || (details->>'members_removed') from public.moderation_log where action = 'group_deleted'), 'Dawn Runners|1');
+reset role; select tst.as_user('', '');
+set role authenticated; select tst.as_user('{M1}', 'authenticated');
+select tst.expect_fail('clients cannot create groups directly', 'insert into public.community_groups (name) values (''Mine'')', 'row-level security');
+reset role; select tst.as_user('', '');
+
+-- ===== moderation history is append-only =====
+set role authenticated; select tst.as_user('{AD5}', 'authenticated');
+select tst.expect_eq('admin cannot edit history (0 rows)', tst.affected('update public.moderation_log set note = ''tampered'''), '0');
+select tst.expect_eq('admin cannot delete history (0 rows)', tst.affected('delete from public.moderation_log'), '0');
+select tst.expect_eq('admin cannot delete reports (0 rows)', tst.affected('delete from public.reports'), '0');
+select tst.expect_fail('not even an admin can hard-delete REPORTED content through the API', 'delete from public.posts where id = ''{P1}''', 'protected_content');
+reset role;
+select tst.as_user('{AD5}', 'authenticated');   -- even with RLS bypassed, the trigger refuses
+select tst.expect_fail('history trigger refuses updates', 'update public.moderation_log set note = ''x''', 'append-only');
+select tst.expect_fail('history trigger refuses deletes', 'delete from public.moderation_log', 'append-only');
+select tst.as_user('', '');
+
+-- ===== admin views =====
+set role authenticated; select tst.as_user('{AD5}', 'authenticated');
+select tst.expect_eq('trainer posts are excluded from the community views', (select count(*)::text from public.admin_post_overview where author_id = '{TR5}'), '0');
+select tst.expect_eq('likes / comments / images counted', (select like_count || '/' || comment_count || '/' || image_count from public.admin_post_overview where id = '{P1}'), '2/2/1');
+select tst.expect_eq('members view lists clients only (no trainers/admins)', (select count(*)::text from public.admin_member_overview where id::text like 'f5%'), '5');
+select tst.expect_eq('report view only has community targets', (select count(*)::text from public.admin_report_overview where target_type not in ('post','comment','user')), '0');
+select tst.expect_eq('report view shows reported content + reporter', (select target_content || '|' || reporter_email from public.admin_report_overview where id = :'rp3'), 'Day 30 streak!|m3@t.test');
+reset role; select tst.as_user('', '');
+\echo ALL PHASE 5 SQL CHECKS PASSED

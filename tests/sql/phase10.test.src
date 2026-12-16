@@ -1,0 +1,81 @@
+-- Phase 10 tests: shared data between a client and their trainer. Clean install, rolled back at the end.
+-- P1 = client assigned to PT; P2 = client with no trainer; P3 = client assigned to PU (other trainer); PT = trainer; PU = other trainer; PA = admin.
+\set ON_ERROR_STOP on
+\set QUIET on
+begin;
+insert into auth.users values ('{P1}','p1@t.test'),('{P2}','p2@t.test'),('{P3}','p3@t.test'),('{PT}','pt@t.test'),('{PU}','pu@t.test'),('{PA}','pa@t.test');
+insert into public.admin_users values ('{PA}');
+insert into public.profiles (id, full_name, email, role) values ('{P1}','P One','p1@t.test','client'),('{P2}','P Two','p2@t.test','client'),('{P3}','P Three','p3@t.test','client'),('{PT}','Trainer T','pt@t.test','trainer'),('{PU}','Trainer U','pu@t.test','trainer'),('{PA}','Admin','pa@t.test','trainer');
+insert into public.trainer_profiles (user_id, status, is_active) values ('{PT}','verified',true),('{PU}','verified',true);
+select tst.as_user('{PA}', 'authenticated'); set role authenticated;
+select public.admin_link_client('{P1}','{PT}','t'); select public.admin_link_client('{P3}','{PU}','t');
+reset role;
+create function tst.n(q text) returns text language plpgsql as $$ declare v text; begin execute q into v; return v; end $$;
+grant execute on function tst.n(text) to public;
+
+-- trainer writes trainer-owned kinds
+set role authenticated; select tst.as_user('{PT}', 'authenticated');
+select tst.expect_eq('trainer writes a plan for their client', tst.affected('insert into public.shared_items (client_id, trainer_id, kind, item_id, data) values (''{P1}'',''{PT}'',''plan'',''pl1'',''{"title":"Push day"}'')'), '1');
+select tst.expect_eq('trainer writes a reminder', tst.affected('insert into public.shared_items (client_id, trainer_id, kind, item_id, data) values (''{P1}'',''{PT}'',''remind'',''r1'',''{"msg":"hi"}'')'), '1');
+select tst.expect_fail('trainer cannot write as someone else''s trainer', 'insert into public.shared_items (client_id, trainer_id, kind, item_id) values (''{P3}'',''{PU}'',''plan'',''x'')', 'row-level security');
+select tst.expect_fail('trainer cannot write for a client who is not theirs', 'insert into public.shared_items (client_id, trainer_id, kind, item_id) values (''{P3}'',''{PT}'',''plan'',''x'')', 'row-level security');
+select tst.expect_fail('trainer cannot write for an unassigned client', 'insert into public.shared_items (client_id, trainer_id, kind, item_id) values (''{P2}'',''{PT}'',''plan'',''x'')', 'row-level security');
+select tst.expect_fail('unknown kind is refused', 'insert into public.shared_items (client_id, trainer_id, kind, item_id) values (''{P1}'',''{PT}'',''hack'',''x'')', 'violates');
+select tst.expect_fail('oversize item is refused', 'insert into public.shared_items (client_id, trainer_id, kind, item_id, data) values (''{P1}'',''{PT}'',''plan'',''big'', jsonb_build_object(''x'', repeat(''a'', 300000)))', 'violates');
+select tst.expect_eq('the server stamps the author', tst.n('select updated_by::text from public.shared_items where item_id = ''pl1'''), '{PT}');
+-- client side
+select tst.as_user('{P1}', 'authenticated');
+select tst.expect_eq('client reads the plan', tst.n('select data->>''title'' from public.shared_items where kind = ''plan'''), 'Push day');
+select tst.expect_fail('client cannot create a plan', 'insert into public.shared_items (client_id, trainer_id, kind, item_id) values (''{P1}'',''{PT}'',''plan'',''forged'')', 'row-level security');
+select tst.expect_eq('client cannot edit the trainer''s plan (0 rows)', tst.affected('update public.shared_items set data = ''{"title":"hacked"}'' where kind = ''plan'''), '0');
+select tst.expect_eq('client cannot edit the trainer''s reminder (0 rows)', tst.affected('update public.shared_items set deleted = true where kind = ''remind'''), '0');
+select tst.expect_eq('client writes a workout log', tst.affected('insert into public.shared_items (client_id, trainer_id, kind, item_id, data) values (''{P1}'',''{PT}'',''wlog'',''pl1|d1'',''{"submitted":true}'')'), '1');
+select tst.expect_eq('client writes a check-in', tst.affected('insert into public.shared_items (client_id, trainer_id, kind, item_id, data) values (''{P1}'',''{PT}'',''wchk'',''123'',''{"weight":70}'')'), '1');
+select tst.expect_eq('client can edit their own log again (upsert path)', tst.affected('update public.shared_items set data = ''{"submitted":true,"n":2}'' where kind = ''wlog'''), '1');
+select tst.expect_fail('client cannot move a row to another trainer', 'update public.shared_items set trainer_id = ''{PU}'' where kind = ''wlog''', 'row-level security');
+select tst.expect_fail('client cannot delete rows', 'delete from public.shared_items', 'permission denied');
+select tst.expect_eq('client sees only their own rows', tst.n('select count(*) from public.shared_items'), '4');
+select tst.as_user('{PT}', 'authenticated');
+select tst.expect_eq('trainer reads the client''s log', tst.n('select data->>''n'' from public.shared_items where kind = ''wlog'''), '2');
+select tst.expect_eq('trainer marks a log row deleted (tombstone)', tst.affected('update public.shared_items set deleted = true where kind = ''wchk'''), '1');
+-- outsiders
+select tst.as_user('{P2}', 'authenticated');
+select tst.expect_eq('unassigned client sees nothing', tst.n('select count(*) from public.shared_items'), '0');
+select tst.as_user('{P3}', 'authenticated');
+select tst.expect_eq('another client sees nothing', tst.n('select count(*) from public.shared_items'), '0');
+select tst.as_user('{PU}', 'authenticated');
+select tst.expect_eq('another trainer sees nothing', tst.n('select count(*) from public.shared_items'), '0');
+select tst.expect_eq('another trainer cannot edit (0 rows)', tst.affected('update public.shared_items set deleted = true'), '0');
+select tst.as_user('{PA}', 'authenticated');
+select tst.expect_eq('admins cannot read clients'' private data', tst.n('select count(*) from public.shared_items'), '0');
+reset role; select tst.as_user('', 'anon'); set role anon;
+select tst.expect_fail('anon cannot read', 'select count(*) from public.shared_items', 'permission denied');
+select tst.expect_fail('anon cannot write', 'insert into public.shared_items (client_id, trainer_id, kind, item_id) values (''{P1}'',''{PT}'',''wlog'',''x'')', 'permission denied');
+reset role;
+
+-- suspension and unlinking cut access immediately
+select tst.as_user('{PA}', 'authenticated'); set role authenticated;
+select public.admin_client_action('{P1}', 'suspend', 'test');
+select tst.as_user('{P1}', 'authenticated');
+select tst.expect_eq('suspended client reads nothing', tst.n('select count(*) from public.shared_items'), '0');
+select tst.expect_fail('suspended client cannot write', 'insert into public.shared_items (client_id, trainer_id, kind, item_id) values (''{P1}'',''{PT}'',''wlog'',''y'')', 'row-level security');
+select tst.as_user('{PT}', 'authenticated');
+select tst.expect_eq('trainer cannot read a suspended client''s data', tst.n('select count(*) from public.shared_items'), '0');
+select tst.as_user('{PA}', 'authenticated');
+select public.admin_client_action('{P1}', 'activate', 'test');
+select tst.as_user('{PT}', 'authenticated');
+select tst.expect_eq('after reactivation the trainer reads again', tst.n('select count(*) from public.shared_items'), '4');
+select tst.as_user('{PA}', 'authenticated');
+select public.admin_unlink_client('{P1}', 'test');
+select tst.as_user('{PT}', 'authenticated');
+select tst.expect_eq('after unlinking the old trainer reads nothing', tst.n('select count(*) from public.shared_items'), '0');
+select tst.expect_fail('after unlinking the old trainer cannot write', 'insert into public.shared_items (client_id, trainer_id, kind, item_id) values (''{P1}'',''{PT}'',''plan'',''z'')', 'row-level security');
+select tst.as_user('{P1}', 'authenticated');
+select tst.expect_eq('after unlinking the client reads nothing', tst.n('select count(*) from public.shared_items'), '0');
+select tst.as_user('{PA}', 'authenticated');
+select public.admin_link_client('{P1}', '{PU}', 'test');
+select tst.as_user('{PU}', 'authenticated');
+select tst.expect_eq('a new trainer starts with none of the old trainer''s data', tst.n('select count(*) from public.shared_items where client_id = ''{P1}'''), '0');
+reset role;
+\echo ALL PHASE 10 SQL CHECKS PASSED
+rollback;
